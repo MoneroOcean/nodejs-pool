@@ -649,6 +649,74 @@ test("header polling records stale health until a fresh header succeeds", async 
     }
 });
 
+test("main template polling recovers from stale Tari work with an unchanged header", (t) => {
+    const saved = { config: global.config, coinFuncs: global.coinFuncs, support: global.support };
+    const scheduled = [];
+    const replies = [];
+    let header = { height: 100, hash: "xmr-tip", mm: { height: 199, hash: "previous-tari-tip" } };
+    let now = 1000;
+    const stale = { height: 101, difficulty: 2, idHash: "stale", tari: { height: 200, difficulty: 3 } };
+    const fresh = { ...stale, idHash: "fresh", tari: { ...stale.tari, height: 201 } };
+    const failureKey = `xtm:${MAIN_PORT}`;
+
+    try {
+        t.mock.method(Date, "now", () => now);
+        t.mock.method(global, "setTimeout", (fn, _delay, ...args) => scheduled.push(() => fn(...args)));
+        t.mock.method(console, "error", () => {});
+        global.config = { daemon: { port: MAIN_PORT }, pool: {} };
+        global.support = { circularBuffer() { return { enq() {} }; } };
+        global.coinFuncs = {
+            COIN2PORT() { return MAIN_PORT; },
+            getPoolProfile() { return null; },
+            getPortLastBlockHeaderMM(_port, callback) { callback(null, header); },
+            getPortBlockTemplate(_port, callback) { replies.push(callback); },
+            hasTemplateBlob() { return true; },
+            getAuxChainXTM(template) { return template.tari; },
+            algoShortTypeStr() { return "rx/0"; },
+            getPoolHashesPerDifficulty() { return 1; },
+            getMM_PORTS() { return {}; },
+            getMM_CHILD_PORTS() { return {}; },
+            BlockTemplate: class BlockTemplate {
+                constructor(template) { Object.assign(this, template); }
+                nextBlobHex() { return ""; }
+            }
+        };
+        const { manager, state } = createTemplateHarness({ "": 1 });
+        manager.templateUpdate("", false);
+        replies.shift()({ ...stale, idHash: "previous" });
+        header = { ...header, mm: { height: 200, hash: "tari-tip" } };
+        manager.templateUpdate("", false);
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            replies.shift()(stale);
+            if (attempt < 3) scheduled.shift()();
+        }
+        assert.equal(state.newCoinHashFactor[""], 1);
+        assert.equal(state.activeBlockTemplates[""].idHash, "previous");
+        assert.equal(scheduled.length, 0);
+        const failedSince = state.daemonFailureSince[failureKey];
+        assert.equal(failedSince, now);
+
+        now += 60_000;
+        manager.templateUpdate("", false);
+        manager.templateUpdate("", false);
+        assert.equal(replies.length, 1);
+        replies.shift()(stale);
+        assert.equal(state.daemonFailureSince[failureKey], failedSince);
+        assert.equal(scheduled.length, 0);
+
+        manager.templateUpdate("", false);
+        replies.shift()(fresh);
+        assert.equal(state.activeBlockTemplates[""].idHash, "fresh");
+        assert.equal(state.daemonFailureSince[failureKey], undefined);
+        manager.templateUpdate("", false);
+        assert.equal(replies.length, 0);
+    } finally {
+        global.config = saved.config;
+        global.coinFuncs = saved.coinFuncs;
+        global.support = saved.support;
+    }
+});
+
 test("header and template RPC failure grace remain independent", async () => {
     const originalConfig = global.config;
     const originalCoinFuncs = global.coinFuncs;
