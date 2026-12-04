@@ -682,33 +682,37 @@ test("main template polling recovers from stale Tari work with an unchanged head
             }
         };
         const { manager, state } = createTemplateHarness({ "": 1 });
-        manager.templateUpdate("", false);
+        manager.templateUpdate("", true);
         replies.shift()({ ...stale, idHash: "previous" });
         header = { ...header, mm: { height: 200, hash: "tari-tip" } };
-        manager.templateUpdate("", false);
+        scheduled.shift()();
+        assert.equal(scheduled.length, 0);
         for (let attempt = 1; attempt <= 3; attempt++) {
             replies.shift()(stale);
             if (attempt < 3) scheduled.shift()();
         }
         assert.equal(state.newCoinHashFactor[""], 1);
         assert.equal(state.activeBlockTemplates[""].idHash, "previous");
-        assert.equal(scheduled.length, 0);
+        assert.equal(scheduled.length, 1);
         const failedSince = state.daemonFailureSince[failureKey];
         assert.equal(failedSince, now);
 
         now += 60_000;
-        manager.templateUpdate("", false);
-        manager.templateUpdate("", false);
+        scheduled.shift()();
         assert.equal(replies.length, 1);
-        replies.shift()(stale);
-        assert.equal(state.daemonFailureSince[failureKey], failedSince);
         assert.equal(scheduled.length, 0);
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            replies.shift()(stale);
+            if (attempt < 3) scheduled.shift()();
+        }
+        assert.equal(state.daemonFailureSince[failureKey], failedSince);
+        assert.equal(scheduled.length, 1);
 
-        manager.templateUpdate("", false);
+        scheduled.shift()();
         replies.shift()(fresh);
         assert.equal(state.activeBlockTemplates[""].idHash, "fresh");
         assert.equal(state.daemonFailureSince[failureKey], undefined);
-        manager.templateUpdate("", false);
+        scheduled.shift()();
         assert.equal(replies.length, 0);
     } finally {
         global.config = saved.config;
