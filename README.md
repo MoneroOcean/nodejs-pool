@@ -153,6 +153,7 @@ The Docker-based setup and the optional `lib2` altblock stack live in [`lib2/REA
 - Mining ports are not hardcoded in `config.json`; they are read from MySQL table `pool.port_config`.
 - Existing miner sessions are audited against cached permanent wallet bans every six hours, in small batches from the regular housekeeping callback. This adds no ban queries or checks to share processing; payout-split recipients are checked too.
 - If LMDB appears stuck or the API stops moving, start with `mdb_stat -fear ~/pool_db/` and then review PM2 service state.
+- To keep live LMDB backups and share cleanup from overlapping on Linux, set `lmdb_maintenance_lock` in `config.json` to an absolute path in a private, writable directory. Restart `long_runner` and use util-linux `flock -x "$LOCK_PATH" mdb_copy -c "$DB_DIR" "$COPY_DIR"` with the same lock path for each backup. Keep the lock file in place. The kernel releases the lock when the holder closes it or exits. Omitting the setting leaves cleanup unchanged.
 
 ## Testing
 

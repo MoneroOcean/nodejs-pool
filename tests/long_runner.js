@@ -1,5 +1,9 @@
 "use strict";
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 
 const LONG_RUNNER_PATH = require.resolve("../lib/long_runner.js");
@@ -24,6 +28,12 @@ function loadLongRunner() {
         if (typeof previousAutostart === "undefined") delete global.__longRunnerAutostart;
         else global.__longRunnerAutostart = previousAutostart;
     }
+}
+
+function probeExclusiveLock(lockPath) {
+    const result = childProcess.spawnSync("flock", ["-n", lockPath, "-c", "true"], { stdio: "ignore" });
+    if (result.error) throw result.error;
+    return result.status === 0;
 }
 
 function createFakeEnvironment(options = {}) {
@@ -195,6 +205,33 @@ function createFakeEnvironment(options = {}) {
             return cleanShareCalls;
         }
     };
+}
+
+async function exerciseLockedShareCleanup(lockPath, expectedError) {
+    let resolveDatabaseCallback;
+    const databaseCallback = new Promise(function (resolve) {
+        resolveDatabaseCallback = resolve;
+    });
+    createFakeEnvironment();
+    global.config.lmdb_maintenance_lock = lockPath;
+    global.database.cleanShareDB = function (callback) {
+        resolveDatabaseCallback(callback);
+    };
+
+    const cleanup = loadLongRunner().cleanShareDB();
+    const callback = await databaseCallback;
+    assert.equal(probeExclusiveLock(lockPath), false);
+    callback(expectedError);
+
+    if (expectedError) {
+        await assert.rejects(cleanup, function (error) {
+            assert.equal(error, expectedError);
+            return true;
+        });
+    } else {
+        await cleanup;
+    }
+    assert.equal(probeExclusiveLock(lockPath), true);
 }
 
 test.describe("long_runner", { concurrency: false }, () => {
@@ -473,6 +510,18 @@ test("cleanBlockBalanceTable keeps locked and recent hashes and deletes stale ro
 
     assert.deepEqual(deleteBatches.map(function (batch) { return batch.length; }), [250, 1]);
     assert.deepEqual(deleteBatches.flat().sort(), staleHexes.slice().sort());
+});
+
+test("cleanShareDB holds an exclusive flock through success and error callbacks", {
+    skip: process.platform !== "linux"
+}, async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "long-runner-lock-"));
+    try {
+        await exerciseLockedShareCleanup(path.join(tempDirectory, "success.lock"), null);
+        await exerciseLockedShareCleanup(path.join(tempDirectory, "error.lock"), new Error("share cleanup failed"));
+    } finally {
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
 });
 
 test("runTask swallows task failures after logging them", async () => {

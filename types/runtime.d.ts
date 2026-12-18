@@ -418,6 +418,7 @@ export interface PoolConfig {
     coin: CoinConfig;
     daemon: DaemonConfig;
     db_storage_path: string;
+    lmdb_maintenance_lock?: string;
     email: Record<string, string>;
     general: GeneralConfig;
     hostname: string;
