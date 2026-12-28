@@ -1,0 +1,88 @@
+diff --git a/docs/wallet-shutdown-threading.md b/docs/wallet-shutdown-threading.md
+index bee78b0..de06927 100644
+--- a/docs/wallet-shutdown-threading.md
++++ b/docs/wallet-shutdown-threading.md
+@@ -61 +61,13 @@ source changes; a follow-up in that repo can additionally make
+   `WalletApi.shutdownInit` failure is unrelated and excluded from CI).
++
++## Reloading large caches after shutdown
++
++Last updated because a saved WalletGreen cache can exceed the generic
++128 MiB array limit. The wallet-cache-1 build reads the encrypted byte
++array in the local file suffix with a 512 MiB decoded limit. It checks
++the declared length against the remaining encoded data before allocation.
++The on-disk encoding, RPC and network limits are unchanged. A stock build
++may need a full rescan if the saved cache exceeds its limit.
++
++After an upgrade, check the wallet log for a successful cache load and
++compare the wallet block count and last block hash with the daemon.
+diff --git a/src/Wallet/WalletCacheReader.h b/src/Wallet/WalletCacheReader.h
+new file mode 100644
+index 0000000..d375c55
+--- /dev/null
++++ b/src/Wallet/WalletCacheReader.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <stdexcept>
++#include <vector>
++
++#include "Common/MemoryInputStream.h"
++#include "Common/StreamTools.h"
++
++namespace cn {
++
++// Only the local wallet suffix uses this larger limit. Keep the existing
++// vector<uint8_t> encoding, including the varint for each individual byte.
++inline void readWalletCacheBytes(common::MemoryInputStream& stream, size_t remainingSize,
++                                 std::vector<uint8_t>& output) {
++  constexpr uint64_t maxCacheBytes = 512ULL * 1024 * 1024;
++  const size_t start = stream.getPosition();
++  const uint64_t count = common::readVarint<uint64_t>(stream);
++  const size_t prefix = stream.getPosition() - start;
++  if (prefix > remainingSize || count > maxCacheBytes) {
++    throw std::runtime_error("Invalid wallet cache length");
++  }
++
++  // Each byte occupies one or two bytes on disk. Check before allocating.
++  const size_t encoded = remainingSize - prefix;
++  if (encoded < count || encoded > 2 * count) {
++    throw std::runtime_error("Invalid wallet cache size");
++  }
++
++  std::vector<uint8_t> bytes(static_cast<size_t>(count));
++  for (auto& byte : bytes) {
++    common::readVarint(stream, byte);
++  }
++  if (stream.getPosition() - start != remainingSize) {
++    throw std::runtime_error("Trailing wallet cache data");
++  }
++  output.swap(bytes);
++}
++
++} // namespace cn
+diff --git a/src/Wallet/WalletGreen.cpp b/src/Wallet/WalletGreen.cpp
+index b100e6d..bd5da15 100644
+--- a/src/Wallet/WalletGreen.cpp
++++ b/src/Wallet/WalletGreen.cpp
+@@ -8,2 +8,3 @@
+ #include "WalletGreen.h"
++#include "WalletCacheReader.h"
+
+@@ -1128,3 +1129,3 @@ namespace cn
+     suffixSerializer(suffixIv, "suffixIv");
+-    suffixSerializer(encryptedContainer, "encryptedContainer");
++    readWalletCacheBytes(suffixStream, storage.suffixSize() - suffixStream.getPosition(), encryptedContainer);
+
+diff --git a/src/version.h.in b/src/version.h.in
+index dead03a..dc22a9b 100644
+--- a/src/version.h.in
++++ b/src/version.h.in
+@@ -6,2 +6,2 @@
+ #define CCX_WALLET_RELEASE_VERSION "Conceal Wallet v" PROJECT_VERSION_LONG
+-#define CCX_PAYMENT_SERVICE_RELEASE_VERSION "Conceal PaymentService v" PROJECT_VERSION_LONG
+\ No newline at end of file
++#define CCX_PAYMENT_SERVICE_RELEASE_VERSION "Conceal PaymentService v" PROJECT_VERSION_LONG " [wallet-cache-1]"
+\ No newline at end of file
