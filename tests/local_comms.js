@@ -157,28 +157,28 @@ test.describe("local_comms", { concurrency: false }, () => {
 
     test("clearStaleReaders skips when lock.mdb does not exist", () => {
         const db = new Database();
-        let execCalls = 0;
+        let spawnCalls = 0;
         const cleared = db.clearStaleReaders("/tmp/nonexistent-lmdb-dir", {
             existsSync: () => false,
-            execFileSync: () => {
-                execCalls += 1;
-                return "";
+            spawnSync: () => {
+                spawnCalls += 1;
+                return { status: 0, stdout: "", stderr: "" };
             }
         });
         assert.equal(cleared, 0);
-        assert.equal(execCalls, 0);
+        assert.equal(spawnCalls, 0);
     });
 
-    test("clearStaleReaders logs warning when stale readers are cleared and stays quiet at zero", () => {
+    test("clearStaleReaders logs warning when stale readers are cleared and accepts liblmdb exit 1", () => {
         const db = new Database();
         const warnings = [];
         const argsSeen = [];
 
         const clearedSome = db.clearStaleReaders("/tmp/mock-lmdb", {
             existsSync: () => true,
-            execFileSync: (command, args) => {
+            spawnSync: (command, args) => {
                 argsSeen.push([command, args]);
-                return "Reader Table Status\n  2 stale readers cleared.\n";
+                return { status: 1, stdout: "Reader Table Status\n  2 stale readers cleared.\n", stderr: "" };
             },
             warn: (msg) => warnings.push(msg)
         });
@@ -189,7 +189,7 @@ test.describe("local_comms", { concurrency: false }, () => {
 
         const clearedZero = db.clearStaleReaders("/tmp/mock-lmdb", {
             existsSync: () => true,
-            execFileSync: () => "Reader Table Status\n  0 stale readers cleared.\n",
+            spawnSync: () => ({ status: 1, stdout: "Reader Table Status\n  0 stale readers cleared.\n", stderr: "" }),
             warn: (msg) => warnings.push(msg)
         });
         assert.equal(clearedZero, 0);
@@ -203,14 +203,14 @@ test.describe("local_comms", { concurrency: false }, () => {
         const enoent = Object.assign(new Error("spawn mdb_stat ENOENT"), { code: "ENOENT" });
         assert.equal(db.clearStaleReaders("/tmp/mock-lmdb", {
             existsSync: () => true,
-            execFileSync: () => { throw enoent; },
+            spawnSync: () => ({ error: enoent, status: null, stdout: "", stderr: "" }),
             warn: (msg) => warnings.push(msg)
         }), 0);
         assert.equal(warnings.length, 0);
 
         assert.equal(db.clearStaleReaders("/tmp/mock-lmdb", {
             existsSync: () => true,
-            execFileSync: () => { throw new Error("permission denied"); },
+            spawnSync: () => ({ status: 1, stdout: "", stderr: "mdb_env_open failed: permission denied\n" }),
             warn: (msg) => warnings.push(msg)
         }), 0);
         assert.equal(warnings.length, 1);
