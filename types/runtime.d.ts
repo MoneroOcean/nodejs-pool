@@ -352,6 +352,7 @@ export interface LocalDatabaseMethods {
     moveAltBlockReward(sourceId: number | string, targetId: number | string, amount: number): void;
     getOldestLockedBlockHeight(): number | null;
     cleanShareDB(callback: (error?: Error | null) => void): void;
+    clearStaleReaders?(dbPath?: string): number;
     initEnv(): void;
 }
 

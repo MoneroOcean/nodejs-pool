@@ -763,7 +763,7 @@ test "\$(openssl x509 -in cert.pem -pubkey -noout)" = "\$(openssl pkey -in cert.
 # A leaf is not allowed to accept miners until its copied production config,
 # certificates, firewall rules, and relay services have been verified.
 # Direct worker acceptance matches the pool default.
-# NODE_CLUSTER_SCHED_POLICY=none pm2 start init.js --name=pool --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=pool
+# NODE_CLUSTER_SCHED_POLICY=none pm2 start init.js --name=pool --kill-timeout 60000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=pool
 EOF
 
 configure_pool_health_guard

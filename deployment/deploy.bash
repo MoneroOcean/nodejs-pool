@@ -634,17 +634,17 @@ $USER_SQL_CMD -e "UPDATE pool.config SET item_value = '$(cat /home/user/wallets/
 fi
 fi
 if [ "$POOL_DEPLOY_PREPARE" != 1 ]; then
-pm2 describe api >/dev/null 2>&1 || pm2 start init.js --name=api --log-date-format="YYYY-MM-DD HH:mm Z" -- --module=api
-pm2 describe block_manager >/dev/null 2>&1 || pm2 start init.js --name=block_manager --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z"  -- --module=block_manager
-pm2 describe worker >/dev/null 2>&1 || pm2 start init.js --name=worker --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" --node-args="--max_old_space_size=8192" -- --module=worker
-pm2 describe remote_share >/dev/null 2>&1 || pm2 start init.js --name=remote_share --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=remote_share
-pm2 describe long_runner >/dev/null 2>&1 || pm2 start init.js --name=long_runner --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=long_runner
+pm2 describe api >/dev/null 2>&1 || pm2 start init.js --name=api --kill-timeout 60000 --log-date-format="YYYY-MM-DD HH:mm Z" -- --module=api
+pm2 describe block_manager >/dev/null 2>&1 || pm2 start init.js --name=block_manager --kill-timeout 300000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z"  -- --module=block_manager
+pm2 describe worker >/dev/null 2>&1 || pm2 start init.js --name=worker --kill-timeout 60000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" --node-args="--max_old_space_size=8192" -- --module=worker
+pm2 describe remote_share >/dev/null 2>&1 || pm2 start init.js --name=remote_share --kill-timeout 60000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=remote_share
+pm2 describe long_runner >/dev/null 2>&1 || pm2 start init.js --name=long_runner --kill-timeout 300000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=long_runner
 fi
 # Direct worker acceptance matches the pool default.
-# NODE_CLUSTER_SCHED_POLICY=none pm2 start init.js --name=pool --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=pool
+# NODE_CLUSTER_SCHED_POLICY=none pm2 start init.js --name=pool --kill-timeout 60000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=pool
 if [ "$POOL_DEPLOY_PREPARE" != 1 ]; then
   sleep 20
-  pm2 describe pool_stats >/dev/null 2>&1 || pm2 start init.js --name=pool_stats --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=pool_stats
+  pm2 describe pool_stats >/dev/null 2>&1 || pm2 start init.js --name=pool_stats --kill-timeout 60000 --log-date-format="YYYY-MM-DD HH:mm:ss:SSS Z" -- --module=pool_stats
 fi
 if [ "$POOL_DEPLOY_PREPARE" != 1 ]; then
   # The encrypted wallet is mounted interactively by ~/w.sh.  Keep both the wallet

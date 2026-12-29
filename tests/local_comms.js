@@ -154,4 +154,95 @@ test.describe("local_comms", { concurrency: false }, () => {
             console.error = original.consoleError;
         }
     });
+
+    test("clearStaleReaders skips when lock.mdb does not exist", () => {
+        const db = new Database();
+        let execCalls = 0;
+        const cleared = db.clearStaleReaders("/tmp/nonexistent-lmdb-dir", {
+            existsSync: () => false,
+            execFileSync: () => {
+                execCalls += 1;
+                return "";
+            }
+        });
+        assert.equal(cleared, 0);
+        assert.equal(execCalls, 0);
+    });
+
+    test("clearStaleReaders logs warning when stale readers are cleared and stays quiet at zero", () => {
+        const db = new Database();
+        const warnings = [];
+        const argsSeen = [];
+
+        const clearedSome = db.clearStaleReaders("/tmp/mock-lmdb", {
+            existsSync: () => true,
+            execFileSync: (command, args) => {
+                argsSeen.push([command, args]);
+                return "Reader Table Status\n  2 stale readers cleared.\n";
+            },
+            warn: (msg) => warnings.push(msg)
+        });
+        assert.equal(clearedSome, 2);
+        assert.deepEqual(argsSeen, [["mdb_stat", ["-rr", "/tmp/mock-lmdb"]]]);
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /cleared 2 stale reader\(s\)/);
+
+        const clearedZero = db.clearStaleReaders("/tmp/mock-lmdb", {
+            existsSync: () => true,
+            execFileSync: () => "Reader Table Status\n  0 stale readers cleared.\n",
+            warn: (msg) => warnings.push(msg)
+        });
+        assert.equal(clearedZero, 0);
+        assert.equal(warnings.length, 1);
+    });
+
+    test("clearStaleReaders handles missing mdb_stat silently and warns without throwing on errors", () => {
+        const db = new Database();
+        const warnings = [];
+
+        const enoent = Object.assign(new Error("spawn mdb_stat ENOENT"), { code: "ENOENT" });
+        assert.equal(db.clearStaleReaders("/tmp/mock-lmdb", {
+            existsSync: () => true,
+            execFileSync: () => { throw enoent; },
+            warn: (msg) => warnings.push(msg)
+        }), 0);
+        assert.equal(warnings.length, 0);
+
+        assert.equal(db.clearStaleReaders("/tmp/mock-lmdb", {
+            existsSync: () => true,
+            execFileSync: () => { throw new Error("permission denied"); },
+            warn: (msg) => warnings.push(msg)
+        }), 0);
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /stale reader check failed.*permission denied/);
+    });
+
+    test("initEnv runs stale reader check before opening LMDB environment", () => {
+        const originalConfig = global.config;
+        const db = new Database();
+        const order = [];
+        global.config = {
+            db_storage_path: "/tmp/mock-lmdb-init",
+            general: { dbSizeGB: 2 }
+        };
+        db.clearStaleReaders = (targetPath) => {
+            order.push(["clearStaleReaders", targetPath]);
+            return 0;
+        };
+        db.lmdb = {
+            Env: class MockEnv {
+                open(options) { order.push(["open", options.path]); }
+                openDbi(options) { return options.name; }
+            }
+        };
+        try {
+            db.initEnv();
+            assert.deepEqual(order, [
+                ["clearStaleReaders", "/tmp/mock-lmdb-init"],
+                ["open", "/tmp/mock-lmdb-init"]
+            ]);
+        } finally {
+            global.config = originalConfig;
+        }
+    });
 });
