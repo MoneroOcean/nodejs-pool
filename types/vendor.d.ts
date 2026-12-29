@@ -95,6 +95,7 @@ declare module "node-powhash" {
         c29b_packed_edges(ring: number[]): string;
         c29_cycle_hash(packedEdges: string): Buffer;
         pearl_v3(header: Buffer, proof: Buffer | string, target: Buffer | false): unknown;
+        pearl_v4?(header: Buffer, proof: Buffer | string, target: Buffer | false): unknown;
         setRandomxCacheSize(size: number): void;
         getRandomxCacheSize(): number;
     }

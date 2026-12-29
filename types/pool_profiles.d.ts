@@ -410,8 +410,8 @@ export interface PoolSpecialCoinRuntime {
     kawpowQuickHash(convertedBlob: Buffer, nonce: string, mixhash: string): Buffer;
     slowHashBuff(blob: Buffer, template: ProtoMessage, nonce?: string, mixhash?: string): Buffer | Buffer[] | false;
     slowHashBuffAsync?(blob: Buffer, template: ProtoMessage, minerAddress: string, callback: (result: Buffer | Buffer[] | null | false, errorKind?: string) => void, verifyContext?: ProtoMessage): void;
-    verifyPearlAsync?(header: string, proof: Buffer, target: string, minerAddress: string, callback: (result: unknown, errorKind?: string) => void): void;
-    pearlSolutionId?(headerHex: string, proof: Buffer): unknown;
+    verifyPearlAsync?(header: string, proof: Buffer, target: string, minerAddress: string, callback: (result: unknown, errorKind?: string) => void, certVersion?: number): void;
+    pearlSolutionId?(headerHex: string, proof: Buffer, certVersion?: number): unknown;
     pearlSolutionIdFromData?(solutionData: Buffer): string;
     isHashVerifierEnabled?(): boolean;
 }
