@@ -28,6 +28,8 @@ export interface PoolBlockTemplate extends ProtoMessage {
     hash2?: string;
     header?: string;
     cert_version?: number;
+    ancestor_headers?: string[];
+    ancestor_headers_hex?: string[];
     target?: string;
     pearl_target?: string;
     target_hex?: string;
@@ -83,6 +85,7 @@ export interface PoolJob extends ProtoMessage {
     gatewayTarget?: number;
     incomplete_header_bytes?: string;
     cert_version?: number;
+    ancestor_headers?: string[];
     pearl_proof_id?: string;
 }
 

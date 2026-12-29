@@ -21,6 +21,12 @@ const PEARL_SOLUTION_ID = blockTemplate.pearlSolutionId(PEARL_SOLUTION_DATA).toS
 const PEARL_GATEWAY_WORKER_ID = 7;
 
 function pearlSolutionIdFromData(solutionData) {
+    if (Buffer.isBuffer(solutionData) && solutionData[0] === 2) {
+        return crypto.createHash("sha256")
+            .update("PearlHash V4 semantic solution id v2\0", "ascii")
+            .update(solutionData)
+            .digest("hex");
+    }
     return blockTemplate.pearlSolutionId(solutionData).toString("hex");
 }
 
@@ -314,11 +320,16 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
         assert.equal(params.job_id, "7");
         assert.deepEqual(params.plain_proof, Buffer.from("pearl-proof"));
 
-        for (const cert_version of [2, 4, "3", null]) {
+        for (const cert_version of [2, 5, "3", null]) {
             assert.equal(pearlProfile.pool.normalizeNamedSubmitParams({
                 params: { job_id: "7", plain_proof: proof, cert_version }, wireParams: {}
             }), false);
         }
+        assert.equal(pearlProfile.pool.normalizeNamedSubmitParams({
+            params: { job_id: "7", plain_proof: proof, cert_version: 4 },
+            wireParams: {},
+            job: { cert_version: 3 }
+        }), false);
     });
 
     test("normalizes and validates optional Pearl claim fields", () => {
@@ -447,7 +458,7 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
             config: validPearlVerifierConfig(1)
         };
         assert.ok(pearl.parsePearlVerifierResult(base));
-        for (const solution_data of ["", "01f", "02", "01zz", "01".repeat(16 * 1024 + 1)]) {
+        for (const solution_data of ["", "01f", "03", "01zz", "01".repeat(16 * 1024 + 1)]) {
             assert.equal(pearl.parsePearlVerifierResult({ ...base, solution_data }), null);
         }
         assert.equal(pearl.parsePearlVerifierResult({ ...base, full: false }), null);
@@ -1312,5 +1323,144 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
         assert.equal(replies[1].result.error.data.transport.code, "ECONNRESET");
         assert.equal(replies[1].result.error.data.pearl.proof_id, "34".repeat(32));
         assert.equal(JSON.stringify(replies).includes(proof), false);
+    });
+
+    test("supports Pearl V4 (FP8) ancestor headers, compact target flooring, verification routing, and block submission", async () => {
+        const parent = Buffer.alloc(pearl.PEARL_FULL_HEADER_BYTES, 0);
+        const parentHash = crypto.createHash("sha256").update(crypto.createHash("sha256").update(parent).digest()).digest();
+        const rawHeader = Buffer.alloc(pearl.PEARL_HEADER_BYTES, 0);
+        parentHash.copy(rawHeader, 4);
+        const networkTarget = pearl.targetForDifficulty(2);
+        assert.ok(networkTarget);
+        rawHeader.writeUInt32LE(pearl.targetToCompact(networkTarget.target), 72);
+        const { header, recipe } = workerRecipeFixture(rawHeader);
+        const headerBase64 = header.toString("base64");
+        const parentBase64 = parent.toString("base64");
+        const parentHex = parent.toString("hex");
+
+        assert.deepEqual(pearl.decodeAncestorHeaders([parentBase64], header), {
+            base64: [parentBase64],
+            hex: [parentHex]
+        });
+        const badParent = Buffer.from(parent);
+        badParent[0] ^= 1;
+        assert.equal(pearl.decodeAncestorHeaders([badParent.toString("base64")], header), null);
+
+        // getBlockTemplate accepts cert_version 4 with valid linked ancestor_headers.
+        const originalGatewayRequest = pearl.gatewayRequest;
+        let templateResult;
+        try {
+            pearl.gatewayRequest = function onV4MiningInfo(method, _params, callback) {
+                assert.equal(method, "getMiningInfo");
+                callback(null, {
+                    result: {
+                        cert_version: 4,
+                        incomplete_header_bytes: headerBase64,
+                        ancestor_headers: [parentBase64],
+                        target_decimal: pearl.parseMiningHeader(headerBase64).targetDecimal,
+                        ...recipe
+                    }
+                });
+            };
+            templateResult = await new Promise((resolve, reject) => {
+                pearlProfile.rpc.getBlockTemplate({
+                    port: pearl.PEARL_PORT,
+                    profile: pearlProfile,
+                    runtime: {
+                        support: {
+                            rpcPortDaemon2(_port, _path, _req, cb) {
+                                cb({ result: { height: 500, hash: Buffer.from(parentHash).reverse().toString("hex") } });
+                            }
+                        }
+                    },
+                    callback(tpl, err) {
+                        if (err) return reject(err);
+                        return resolve(tpl);
+                    }
+                });
+            });
+        } finally {
+            pearl.gatewayRequest = originalGatewayRequest;
+        }
+        assert.equal(templateResult.cert_version, 4);
+        assert.deepEqual(templateResult.ancestor_headers, [parentBase64]);
+        assert.deepEqual(templateResult.ancestor_headers_hex, [parentHex]);
+
+        // buildPearlJobPayload emits V4 fields with compact-floored share target.
+        const newJob = { id: "v4-job-1" };
+        const payload = pearlProfile.pool.buildJobPayload({
+            blockTemplate: templateResult,
+            coinDiff: 1.5,
+            newJob
+        });
+        assert.equal(payload.cert_version, 4);
+        assert.deepEqual(payload.ancestor_headers, [parentHex]);
+        assert.match(payload.share_bits, /^[0-9a-f]{8}$/);
+        assert.match(payload.network_bits, /^[0-9a-f]{8}$/);
+        assert.equal(newJob.cert_version, 4);
+        assert.deepEqual(newJob.ancestor_headers, [parentBase64]);
+        const expectedFloored = pearl.targetFloorToCompact(pearl.targetForDifficulty(1.5).target);
+        assert.equal(newJob.targetDecimal, expectedFloored.target.toString(10));
+
+        // verifyPearlShare routes V4 shares with certVersion=4 and requires 0x02 solution_data prefix.
+        const v4SolutionData = Buffer.from([2, ...Buffer.alloc(32, 0x77)]);
+        const v4SolutionId = pearlSolutionIdFromData(v4SolutionData);
+        const proof = Buffer.from("pearl-v4-proof");
+        const seen = { identityVersion: null, verifyVersion: null, verified: [], invalid: [] };
+        const shareCtx = {
+            blockTemplate: { header: headerBase64, target: templateResult.target, height: 501 },
+            params: { plain_proof: proof },
+            job: { ...newJob, difficulty: 1.5 },
+            miner: { payout: "miner" },
+            coinFuncs: {
+                pearlSolutionId(_h, _p, certVersion) {
+                    seen.identityVersion = certVersion;
+                    return { valid: true, solution_id: v4SolutionId, config: validPearlVerifierConfig(262144) };
+                },
+                pearlSolutionIdFromData,
+                verifyPearlAsync(_h, _p, _t, _m, cb, certVersion) {
+                    seen.verifyVersion = certVersion;
+                    cb({
+                        valid: true,
+                        full: true,
+                        candidate: true,
+                        jackpot: "00".repeat(32),
+                        proof_id: "55".repeat(32),
+                        solution_data: v4SolutionData.toString("hex"),
+                        config: { ...validPearlVerifierConfig(262144), h: 16, w: 16, device: 1 }
+                    });
+                }
+            },
+            invalidShare() { return "invalid"; },
+            processShareCB(result) { seen.invalid.push(result); },
+            addWalletTrust() {},
+            verifyShareCB(...args) { seen.verified.push(args); }
+        };
+        assert.equal(pearlProfile.pool.verifySpecialShare(shareCtx), true);
+        assert.equal(seen.identityVersion, 4);
+        assert.equal(seen.verifyVersion, 4);
+        assert.equal(seen.invalid.length, 0);
+        assert.equal(seen.verified.length, 1);
+        assert.equal(seen.verified[0][4], true);
+
+        // submitBlockRpc forwards ancestor_headers in mining_job for V4 jobs.
+        let submitted;
+        try {
+            pearl.gatewayRequest = function onV4Submit(method, params, callback) {
+                submitted = { method, params };
+                callback(null, { result: { status: "accepted", block_hash: "cd".repeat(32) } });
+            };
+            const submitRes = await submitGatewayProof({
+                blockData: proof.toString("base64"),
+                job: newJob,
+                params: { plain_proof: proof, pearl_solution_id: v4SolutionId }
+            });
+            assert.equal(submitRes.status, 200);
+        } finally {
+            pearl.gatewayRequest = originalGatewayRequest;
+        }
+        assert.equal(submitted.method, "submitPlainProof");
+        assert.equal(submitted.params.mining_job.cert_version, 4);
+        assert.deepEqual(submitted.params.mining_job.ancestor_headers, [parentBase64]);
     });
 });
