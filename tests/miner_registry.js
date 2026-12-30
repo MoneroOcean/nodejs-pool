@@ -272,3 +272,57 @@ test("cached ban audit batches live miners and honors an unban before queued wor
         global.config = originalConfig;
     }
 });
+
+test("evictBannedMiners evicts newly banned miners immediately and re-runs if triggered mid-audit", async () => {
+    const originalConfig = global.config;
+    const originalNow = Date.now;
+    const originalSetImmediate = global.setImmediate;
+    const originalLog = console.log;
+    const now = 1000;
+    const queued = [];
+    const logs = [];
+    const bannedAddresses = {};
+    const state = createState(bannedAddresses);
+    const registry = createTestRegistry(state);
+    Date.now = () => now;
+    global.config = {pool: {minerTimeout: 100000000}};
+    global.setImmediate = function queueImmediate(callback) {
+        queued.push(callback);
+    };
+    console.log = function captureLog(message) { logs.push(String(message)); };
+
+    try {
+        for (let index = 0; index < 105; ++index) {
+            const miner = createMiner(`miner-${index}`, `wallet-${index}`);
+            addMiner(registry, state, miner, createSocket(miner.id));
+        }
+
+        // First periodic audit sets the 6h cooldown.
+        registry.checkAliveMiners();
+        while (queued.length > 0) queued.shift()();
+        assert.equal(state.activeMiners.size, 105);
+
+        // Ban wallet-104 immediately without advancing the 6h clock.
+        bannedAddresses["wallet-104"] = "Reported as botnet";
+        registry.evictBannedMiners();
+        assert.equal(queued.length, 1);
+
+        // Process first 100 miners (wallet-0..99). Then ban wallet-0 (already scanned!) mid-audit.
+        queued.shift()();
+        assert.equal(state.activeMiners.has("miner-0"), true);
+        bannedAddresses["wallet-0"] = "Reported abuse";
+        registry.evictBannedMiners();
+
+        // Drain remaining batch plus the follow-up pass queued by auditPending.
+        while (queued.length > 0) queued.shift()();
+        assert.equal(state.activeMiners.has("miner-104"), false);
+        assert.equal(state.activeMiners.has("miner-0"), false);
+        assert.equal(state.activeMiners.size, 103);
+        assert.equal(logs.filter((message) => message.includes("Cached ban audit")).length, 2);
+    } finally {
+        console.log = originalLog;
+        global.setImmediate = originalSetImmediate;
+        Date.now = originalNow;
+        global.config = originalConfig;
+    }
+});

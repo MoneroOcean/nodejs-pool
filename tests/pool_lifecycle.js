@@ -154,6 +154,121 @@ test("worker startup loads the IP whitelist before starting port servers", () =>
     }
 });
 
+test("worker startup awaits initial ban rules before listening and evicts newly banned miners on refresh", async () => {
+    const saved = {
+        config: global.config, mysql: global.mysql, coinFuncs: global.coinFuncs,
+        setInterval, setTimeout, clearTimeout, exit: process.exit, log: console.log, error: console.error
+    };
+    const state = {
+        threadName: "", ipWhitelist: {}, walletLastCheckTime: {}, lastMinerLogTime: {},
+        lastMinerNotifyTime: {}, minerAgents: {}, bannedAddresses: {}, notifyAddresses: {},
+        walletTrust: {}, walletLastSeeTime: {}, walletDebug: {}, bannedTmpIPs: {},
+        bannedTmpWallets: {}, bannedBigTmpWallets: {}, freeEthExtranonces: 0,
+        newCoinHashFactor: {}, lastCoinHashFactor: {}, lastCoinHashFactorMM: {}
+    };
+    const fakeFs = Object.create(fs);
+    const missingFile = Object.assign(new Error("missing test file"), {code: "ENOENT"});
+    fakeFs.readFileSync = () => { throw missingFile; };
+    fakeFs.readFile = (_fileName, _encoding, callback) => queueMicrotask(() => callback(missingFile));
+    fakeFs.access = (_fileName, _mode, callback) => callback(missingFile);
+    fakeFs.writeFile = (_fileName, _contents, callback) => callback(null);
+
+    let resolveInitialBans;
+    let banRows = [{mining_address: "banned-initial", reason: "Reported as botnet"}];
+    let banQueryCount = 0;
+    let refreshBansFn = null;
+    let evictCalls = 0;
+    let portServersStarted = false;
+    let bansSeenAtListen = null;
+
+    try {
+        global.config = {
+            pool_id: 1, max_pool_worker_num: 10, worker_num: 1,
+            pool: {retargetTime: 30}, ports: [{}], daemon: {enableAlgoSwitching: false},
+            general: {adminEmail: ""}, bind_ip: "", hostname: ""
+        };
+        global.mysql = {
+            query(sql) {
+                if (sql.includes("MAX(id)")) return Promise.resolve([{maxId: 1}]);
+                if (sql.startsWith("SELECT id")) return Promise.resolve([{id: 1}]);
+                if (sql.includes("FROM bans")) {
+                    banQueryCount += 1;
+                    if (banQueryCount === 1) {
+                        return new Promise((resolve) => { resolveInitialBans = resolve; });
+                    }
+                    return Promise.resolve(banRows);
+                }
+                return Promise.resolve([]);
+            }
+        };
+        global.coinFuncs = {uniqueWorkerIdBits: 0};
+        global.setInterval = (fn, delay) => {
+            if (delay === 10 * 60 * 1000 && fn.name === "refreshBans") refreshBansFn = fn;
+            return null;
+        };
+        global.setTimeout = () => ({unref() {}});
+        global.clearTimeout = () => {};
+        process.exit = () => { throw new Error("unexpected exit"); };
+        console.log = () => {};
+        console.error = () => {};
+
+        createLifecycle({
+            cluster: {worker: {id: 1}},
+            fs: fakeFs,
+            os: {cpus: () => []},
+            pruneTimedEntries() {},
+            retention: {walletCheck: 0, minerLog: 0, minerNotify: 0, minerAgents: 0},
+            state,
+            minerRegistry: {
+                checkAliveMiners() {},
+                retargetMiners() {},
+                evictBannedMiners() { evictCalls += 1; }
+            },
+            shareProcessor: {replaceExtraWalletVerify() {}, drainExtraVerifyWalletHashes() { return []; }},
+            templateManager: {templateUpdate() {}, anchorBlockUpdate() {}},
+            messageHandler() {},
+            startPortServers() {
+                portServersStarted = true;
+                bansSeenAtListen = {...state.bannedAddresses};
+                return Promise.resolve();
+            }
+        }).startWorker();
+
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(portServersStarted, false, "listeners must wait for the initial bans query");
+
+        resolveInitialBans(banRows);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(portServersStarted, true);
+        assert.deepEqual(bansSeenAtListen, {"banned-initial": "Reported as botnet"});
+        assert.equal(evictCalls, 1);
+
+        assert.equal(typeof refreshBansFn, "function");
+        refreshBansFn();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(evictCalls, 1, "unchanged ban refresh should not trigger extra eviction");
+
+        banRows = [
+            {mining_address: "banned-initial", reason: "Reported as botnet"},
+            {mining_address: "banned-later", reason: "Reported abuse"}
+        ];
+        refreshBansFn();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(evictCalls, 2, "newly added ban must immediately evict connected miners");
+        assert.equal(state.bannedAddresses["banned-later"], "Reported abuse");
+    } finally {
+        global.config = saved.config;
+        global.mysql = saved.mysql;
+        global.coinFuncs = saved.coinFuncs;
+        global.setInterval = saved.setInterval;
+        global.setTimeout = saved.setTimeout;
+        global.clearTimeout = saved.clearTimeout;
+        process.exit = saved.exit;
+        console.log = saved.log;
+        console.error = saved.error;
+    }
+});
+
 for (const {name, override, initialPolicy, expectedPolicy} of [
     {name: "default direct acceptance", override: undefined, initialPolicy: 2, expectedPolicy: 1},
     {name: "explicit round robin", override: "rr", initialPolicy: 2, expectedPolicy: 2},
