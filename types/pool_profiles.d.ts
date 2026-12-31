@@ -19,6 +19,10 @@ export interface PoolBlockTemplate extends ProtoMessage {
     isHashFactorChange: boolean;
     templateSubmissions?: Set<string>;
     templateSubmissionLimitLogged?: boolean;
+    servedDifficulties?: Map<string, number>;
+    servedFixedDifficulty?: number;
+    getPearlTierHeader?: (workerId: number) => string | null;
+    resolvePearlDifficultyTier?: (requestedCoinDiff: number, minCoinDiff: number, coinHashFactor: number, hashesPerDifficulty: number) => {workerId: number, headerBase64: string, coinDiff: number};
     coin: string;
     port: number;
     height: number;
@@ -84,6 +88,7 @@ export interface PoolJob extends ProtoMessage {
     targetDecimal?: string;
     gatewayTarget?: number;
     incomplete_header_bytes?: string;
+    pearl_worker_id?: number;
     cert_version?: number;
     ancestor_headers?: string[];
     pearl_proof_id?: string;
@@ -510,6 +515,7 @@ export interface PoolProfileSettings {
 export interface PoolJobSettings {
     integerDifficulty?: boolean;
     sharedTemplateNonces?: boolean;
+    sharedTemplateSubmissions?: boolean;
     disableProxyNonce?: boolean;
     useEthJobId?: boolean;
     requiresExtranonce?: boolean;

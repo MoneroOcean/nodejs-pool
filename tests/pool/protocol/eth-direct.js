@@ -163,9 +163,24 @@ test("erg sends the final per-miner target and identity difficulty to BzMiner-li
         miner.newDiffToSet = 80000000;
         miner.sendSameCoinJob();
 
+        // Difficulty stays locked per (template, extranonce) until the next template.
         assert.equal(authorizeReply.pushes.length, 4);
         assert.equal(authorizeReply.pushes[3].method, "mining.notify");
-        assert.equal(authorizeReply.pushes[3].params[6], (global.coinFuncs.baseDiff() / 80000000n).toString());
+        assert.equal(authorizeReply.pushes[3].params[6], expectedShareTarget.toString());
+        assert.equal(miner.last_diff, 1);
+
+        const thirdTemplate = createBaseTemplate({
+            coin: "ERG",
+            port: ERG_PORT,
+            idHash: "erg-template-push-3",
+            height: 303
+        });
+        thirdTemplate.difficulty = networkDifficulty;
+        runtime.setTemplate(thirdTemplate);
+
+        assert.equal(authorizeReply.pushes.length, 5);
+        assert.equal(authorizeReply.pushes[4].method, "mining.notify");
+        assert.equal(authorizeReply.pushes[4].params[6], (global.coinFuncs.baseDiff() / 80000000n).toString());
         assert.equal(miner.last_diff, 1);
     } finally {
         await runtime.stop();

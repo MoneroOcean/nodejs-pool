@@ -1645,4 +1645,163 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
             assert.equal(verified[0][5], true);
         }
     });
+
+    test("binds Pearl difficulty tiers to distinct worker_id headers and submits winning blocks with the tier worker_id", async () => {
+        const previousConfig = global.config;
+        const previousCoinFuncs = global.coinFuncs;
+        const originalGatewayRequest = pearl.gatewayRequest;
+        try {
+            global.config = { daemon: { port: 18081 }, general: { testnet: false }, pool: { minDifficulty: 10000 } };
+            const Coin = require("../../../lib/coins/index.js");
+            const coinRuntime = new Coin({});
+            coinRuntime.uniqueWorkerId = 5;
+            coinRuntime.uniqueWorkerIdBits = 5; // 8 disjoint tiers per worker: (tier << 5) | 5
+            global.coinFuncs = coinRuntime;
+
+            const rawHeader = Buffer.alloc(pearl.PEARL_HEADER_BYTES, 0);
+            const netTarget = pearl.targetForDifficulty(1000000000);
+            rawHeader.writeUInt32LE(pearl.targetToCompact(netTarget.target), 72);
+            const { header, recipe } = workerRecipeFixture(rawHeader);
+            const baseHeader64 = header.toString("base64");
+            const parsedBase = pearl.parseMiningHeader(baseHeader64);
+            const bt = new coinRuntime.BlockTemplate({
+                coin: "PRL",
+                port: pearl.PEARL_PORT,
+                hash: baseHeader64,
+                header: baseHeader64,
+                incomplete_header_bytes: baseHeader64,
+                cert_version: pearl.PEARL_CERT_VERSION,
+                target: parsedBase.targetDecimal,
+                pearl_target: parsedBase.targetDecimal,
+                target_hex: parsedBase.targetHex,
+                target_compact: parsedBase.compact,
+                difficulty: parsedBase.difficulty,
+                height: 164500,
+                ...recipe
+            });
+
+            // 1. Different requested difficulties map to distinct worker_id slots and distinct 76-byte headers.
+            const t0 = bt.resolvePearlDifficultyTier(10000, 10000, 1, 1e6);
+            const t1 = bt.resolvePearlDifficultyTier(40000, 10000, 1, 1e6);
+            const t2 = bt.resolvePearlDifficultyTier(160000, 10000, 1, 1e6);
+            const t3 = bt.resolvePearlDifficultyTier(640000, 10000, 1, 1e6);
+            assert.equal(t0.workerId, 5);
+            assert.equal(t1.workerId, (1 << 5) | 5);
+            assert.equal(t2.workerId, (2 << 5) | 5);
+            assert.equal(t3.workerId, (3 << 5) | 5);
+            assert.equal(new Set([t0.headerBase64, t1.headerBase64, t2.headerBase64, t3.headerBase64]).size, 4);
+            assert.deepEqual([t0.coinDiff, t1.coinDiff, t2.coinDiff, t3.coinDiff], [10000, 40000, 160000, 640000]);
+
+            // Repeated tier lookup stays immutable even if coinHashFactor changes mid-template.
+            const t1Again = bt.resolvePearlDifficultyTier(45000, 10000, 0.25, 1e6);
+            assert.deepEqual(t1Again, t1);
+
+            // 2. buildPearlJobPayload emits the tier header, and verifyPearlShare rejects a tier-0 header submitted on a tier-1 job.
+            const tier1Job = { id: "prl-tier-1", difficulty: t1.coinDiff, incomplete_header_bytes: t1.headerBase64, pearl_worker_id: t1.workerId };
+            const payload = pearlProfile.pool.buildJobPayload({ blockTemplate: bt, coinDiff: t1.coinDiff, newJob: tier1Job });
+            const t1HeaderHex = Buffer.from(t1.headerBase64, "base64").toString("hex");
+            const t0HeaderHex = Buffer.from(t0.headerBase64, "base64").toString("hex");
+            assert.equal(payload.header, t1HeaderHex);
+
+            const v3SolutionData = Buffer.from([1, ...Buffer.alloc(32, 0x99)]);
+            const v3SolutionId = pearlSolutionIdFromData(v3SolutionData);
+            const proof = Buffer.from("tier1-proof");
+            const rejectedMismatch = [];
+            pearlProfile.pool.verifySpecialShare({
+                blockTemplate: bt,
+                params: { plain_proof: proof },
+                job: { ...tier1Job, incomplete_header_bytes: t0.headerBase64 },
+                miner: { payout: "miner" },
+                coinFuncs: {
+                    pearlSolutionId(headerHex) {
+                        assert.equal(headerHex, t0HeaderHex);
+                        return { valid: true, solution_id: v3SolutionId, config: validPearlVerifierConfig(128) };
+                    },
+                    pearlSolutionIdFromData,
+                    verifyPearlAsync() {
+                        assert.fail("mismatched tier header must fail before verifier");
+                    }
+                },
+                invalidShare() { return false; },
+                processShareCB(res) { rejectedMismatch.push(res); },
+                verifyShareCB() { assert.fail("mismatched tier header must not be credited"); }
+            });
+            assert.deepEqual(rejectedMismatch, [false]);
+
+            // Matching tier-1 header verifies cleanly and submits winning block with worker_id = t1.workerId (37), not 5.
+            const verified = [];
+            pearlProfile.pool.verifySpecialShare({
+                blockTemplate: bt,
+                params: { plain_proof: proof },
+                job: tier1Job,
+                miner: { payout: "miner" },
+                coinFuncs: {
+                    pearlSolutionId(headerHex) {
+                        assert.equal(headerHex, t1HeaderHex);
+                        return { valid: true, solution_id: v3SolutionId, config: validPearlVerifierConfig(128) };
+                    },
+                    pearlSolutionIdFromData,
+                    verifyPearlAsync(headerHex, _p, _t, _m, cb) {
+                        assert.equal(headerHex, t1HeaderHex);
+                        cb({
+                            valid: true,
+                            full: true,
+                            candidate: true,
+                            jackpot: "00".repeat(32),
+                            proof_id: "77".repeat(32),
+                            solution_data: v3SolutionData.toString("hex"),
+                            config: validPearlVerifierConfig(128)
+                        });
+                    }
+                },
+                invalidShare() { return false; },
+                processShareCB() { assert.fail("valid tier-1 proof must not be rejected"); },
+                addWalletTrust() {},
+                verifyShareCB(...args) { verified.push(args); }
+            });
+            assert.equal(verified.length, 1);
+
+            let submittedWorkerId = null;
+            pearl.gatewayRequest = function onTierSubmit(_method, params, callback) {
+                submittedWorkerId = params.mining_job.worker_id;
+                callback(null, { result: { status: "accepted", block_hash: "ef".repeat(32) } });
+            };
+            const submitRes = await new Promise((resolve) => pearlProfile.pool.submitBlockRpc.call(pearlProfile.pool, {
+                blockTemplate: bt,
+                blockData: proof.toString("base64"),
+                job: tier1Job,
+                params: { plain_proof: proof, pearl_solution_id: v3SolutionId },
+                replyFn(result, status) { resolve({ result, status }); }
+            }));
+            assert.equal(submitRes.status, 200);
+            assert.equal(submittedWorkerId, t1.workerId);
+
+            // 3. When uniqueWorkerIdBits >= 8 (no free tier bits), all difficulties lock to one single diff on baseWorkerId.
+            coinRuntime.uniqueWorkerIdBits = 9;
+            const singleBt = new coinRuntime.BlockTemplate({
+                coin: "PRL",
+                port: pearl.PEARL_PORT,
+                hash: baseHeader64,
+                header: baseHeader64,
+                incomplete_header_bytes: baseHeader64,
+                cert_version: pearl.PEARL_CERT_VERSION,
+                target: parsedBase.targetDecimal,
+                pearl_target: parsedBase.targetDecimal,
+                target_hex: parsedBase.targetHex,
+                target_compact: parsedBase.compact,
+                difficulty: parsedBase.difficulty,
+                height: 164501,
+                ...recipe
+            });
+            const s1 = singleBt.resolvePearlDifficultyTier(10000, 10000, 1, 1e6);
+            const s2 = singleBt.resolvePearlDifficultyTier(160000, 10000, 1, 1e6);
+            assert.equal(s1.workerId, 5);
+            assert.equal(s2.workerId, 5);
+            assert.equal(s1.coinDiff, s2.coinDiff);
+        } finally {
+            pearl.gatewayRequest = originalGatewayRequest;
+            global.coinFuncs = previousCoinFuncs;
+            global.config = previousConfig;
+        }
+    });
 });

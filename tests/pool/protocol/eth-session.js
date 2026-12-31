@@ -439,10 +439,10 @@ test("eth subscribe reserves unique extranonces before authorize", async () => {
         assert.equal(victimSubscribe.replies[0].error, null);
         assert.equal(attackerSubscribe.replies[0].error, null);
         assert.notEqual(victimSubscribe.replies[0].result[1], attackerSubscribe.replies[0].result[1]);
-        assert.equal(victimSubscribe.replies[0].result[1], "0008");
-        assert.equal(attackerSubscribe.replies[0].result[1], "0007");
-        assert.equal(victimSocket.eth_extranonce_preview_id, 8);
-        assert.equal(attackerSocket.eth_extranonce_preview_id, 7);
+        assert.equal(victimSubscribe.replies[0].result[1], "0007");
+        assert.equal(attackerSubscribe.replies[0].result[1], "0008");
+        assert.equal(victimSocket.eth_extranonce_preview_id, 7);
+        assert.equal(attackerSocket.eth_extranonce_preview_id, 8);
         assert.equal(victimSocket.eth_extranonce_id, undefined);
         assert.equal(attackerSocket.eth_extranonce_id, undefined);
 
@@ -465,10 +465,10 @@ test("eth subscribe reserves unique extranonces before authorize", async () => {
         assert.deepEqual(victimAuthorize.replies, [{ error: null, result: true }]);
         assert.equal(attackerSocket.eth_extranonce_preview_id, undefined);
         assert.equal(victimSocket.eth_extranonce_preview_id, undefined);
-        assert.equal(attackerSocket.eth_extranonce_id, 7);
-        assert.equal(victimSocket.eth_extranonce_id, 8);
-        assert.equal(runtime.getState().activeMiners.get(attackerSocket.miner_id).eth_extranonce, "0007");
-        assert.equal(runtime.getState().activeMiners.get(victimSocket.miner_id).eth_extranonce, "0008");
+        assert.equal(attackerSocket.eth_extranonce_id, 8);
+        assert.equal(victimSocket.eth_extranonce_id, 7);
+        assert.equal(runtime.getState().activeMiners.get(attackerSocket.miner_id).eth_extranonce, "0008");
+        assert.equal(runtime.getState().activeMiners.get(victimSocket.miner_id).eth_extranonce, "0007");
     } finally {
         await runtime.stop();
     }
@@ -746,6 +746,89 @@ test("re-delivering an identical raw RPC template preserves templateSubmissions 
         assert.equal(runtime.getState().shareStats.normalShares, 1);
     } finally {
         global.coinFuncs.slowHashBuffAsync = origSlowHashBuffAsync;
+        await runtime.stop();
+    }
+});
+
+test("locks ERG difficulty per (template, extranonce) across retargets and reconnects, and allocates free extranonces FIFO", async () => {
+    const { runtime } = await startHarness({
+        uniqueWorkerId: 1,
+        uniqueWorkerIdBits: 4,
+        freeEthExtranonces: [1, 2, 3, 4],
+        coinHashFactors: { ERG: 0.0001 },
+        templates: [createBaseTemplate({ coin: "", port: MAIN_PORT, height: 100, difficulty: 1000000 })]
+    });
+    const clients = [];
+
+    try {
+        runtime.setTemplate({
+            coin: "ERG",
+            port: ERG_PORT,
+            height: 301,
+            difficulty: 1000000000000,
+            hash: "aa".repeat(32),
+            hash2: "bb".repeat(32),
+            coinHashFactor: 0.0001,
+            isHashFactorChange: false
+        });
+
+        async function connectErg(id, diff, worker) {
+            const client = new JsonLineClient(MAIN_PORT);
+            clients.push(client);
+            await client.connect();
+            const reply = await client.request({
+                id,
+                method: "login",
+                params: { login: `${MAIN_WALLET}+${diff}`, pass: `${worker}~autolykos2`, agent: "miner/1" }
+            });
+            return { client, reply };
+        }
+
+        // 1. FIFO extranonce reuse: allocate 1, 2, 3 -> close 1 -> next login must receive 4 (oldest), not 1.
+        const c1 = await connectErg(1, 10000, "w1");
+        const c2 = await connectErg(2, 10000, "w2");
+        const c3 = await connectErg(3, 10000, "w3");
+        const en1 = c1.reply.result.extra_nonce;
+        assert.equal(en1, "0011"); // (1 << 4) + 1
+        assert.equal(c2.reply.result.extra_nonce, "0021");
+        assert.equal(c3.reply.result.extra_nonce, "0031");
+
+        await c1.client.close();
+        await flushTimers();
+
+        const c4 = await connectErg(4, 50000, "w4");
+        assert.equal(c4.reply.result.extra_nonce, "0041", "FIFO allocation must pick oldest free extranonce (4) instead of just-released (1)");
+
+        // 2. When extranonce 1 is eventually reallocated on the same template, its difficulty remains locked to its first issued diff (1e8).
+        const c5 = await connectErg(5, 50000, "w5");
+        assert.equal(c5.reply.result.extra_nonce, en1);
+        const m5 = [...runtime.getState().activeMiners.values()].find((m) => m.eth_extranonce === en1);
+        assert.ok(m5);
+        const lockedJob = m5.validJobs.toarray().find((job) => job.coin === "ERG");
+        assert.equal(lockedJob.difficulty, 100000000);
+
+        // 3. Mid-block VarDiff change on the same connection also stays locked until the next template.
+        m5.setNewDiff(50000);
+        m5.sendSameCoinJob();
+        const retargetedJob = m5.validJobs.toarray().at(-1);
+        assert.equal(retargetedJob.difficulty, 100000000);
+
+        // 4. On the next block template, the new difficulty (5e8) takes effect.
+        runtime.setTemplate({
+            coin: "ERG",
+            port: ERG_PORT,
+            height: 302,
+            difficulty: 1000000000000,
+            hash: "cc".repeat(32),
+            hash2: "dd".repeat(32),
+            coinHashFactor: 0.0001,
+            isHashFactorChange: false
+        });
+        const nextBlockJob = m5.validJobs.toarray().at(-1);
+        assert.equal(nextBlockJob.height, 302);
+        assert.equal(nextBlockJob.difficulty, 500000000);
+    } finally {
+        for (const client of clients) await client.close();
         await runtime.stop();
     }
 });
