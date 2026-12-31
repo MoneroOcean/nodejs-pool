@@ -1198,4 +1198,207 @@ test("share processor records accepted shares through the common verification pa
         global.setTimeout = originalSetTimeout;
     }
 });
+
+test("share accumulator advances height monotonically without extra flushes across block heights", async () => {
+    const debug = function captureDebug() {};
+    debug.enabled = false;
+    const databaseShares = [];
+    const activeBlockTemplates = {
+        "": { idHash: "template-102" }
+    };
+    const minerWallets = {
+        wallet: {
+            connectTime: Date.now(),
+            count: 1,
+            hashes: 0,
+            last_ver_shares: 0
+        }
+    };
+    const lastMinerLogTime = {};
+
+    global.config = {
+        pool: {
+            shareAccTime: 60,
+            targetTime: 30,
+            trustThreshold: 1,
+            trustMin: 0,
+            trustedMiners: false,
+            minerThrottleSharePerSec: 1000,
+            minerThrottleShareWindow: 10
+        },
+        daemon: {
+            port: 39001
+        },
+        pool_id: 7,
+        general: {
+            adminEmail: "admin@example.invalid"
+        }
+    };
+    global.protos = {
+        Share: {
+            encode(payload) {
+                return payload;
+            }
+        }
+    };
+    global.database = {
+        role: "remote",
+        storeShare(height, payload) {
+            databaseShares.push({ height, payload });
+        }
+    };
+    global.support = {
+        sendEmail() {}
+    };
+    const defaultProfile = { pool: {} };
+    global.coinFuncs = {
+        constructNewBlob() {
+            return Buffer.from("feedbeef", "hex");
+        },
+        convertBlob(buffer) {
+            return Buffer.from(buffer);
+        },
+        slowHashBuff() {
+            return Buffer.from("f".repeat(64), "hex");
+        },
+        slowHashAsync(_buffer, _blockTemplate, _wallet, callback) {
+            callback("f".repeat(64));
+        },
+        constructMMChildBlockBlob() {
+            throw new Error("MM path should not be used in this test");
+        },
+        getPoolProfile() {
+            return defaultProfile;
+        },
+        getJobProfile() {
+            return defaultProfile;
+        }
+    };
+
+    const originalDateNow = Date.now;
+    const originalSetTimeout = global.setTimeout;
+    let fakeNow = 1700000000000;
+    const scheduled = [];
+    Date.now = () => fakeNow;
+    global.setTimeout = function captureTimeout(callback, _delay, ...args) {
+        scheduled.push(() => callback(...args));
+        return { unref() {} };
+    };
+
+    const shareProcessor = createShareProcessor({
+        crypto: require("node:crypto"),
+        debug,
+        divideBaseDiff() {
+            return 1000n;
+        },
+        bigIntFromBuffer() {
+            return 1n;
+        },
+        bigIntToBuffer(value, options) {
+            let hex = BigInt(value).toString(16);
+            if (hex.length % 2) hex = `0${hex}`;
+            if (options && options.size) hex = hex.padStart(options.size * 2, "0");
+            const buffer = Buffer.from(hex, "hex");
+            return options && options.endian === "little" ? Buffer.from(buffer).reverse() : buffer;
+        },
+        toBigInt(value) {
+            return BigInt(value);
+        },
+        baseRavenDiff: 1,
+        anchorState: { current: 101 },
+        activeBlockTemplates,
+        proxyMiners: {},
+        minerWallets,
+        ipWhitelist: {},
+        walletTrust: { wallet: 0 },
+        walletLastSeeTime: {},
+        processSend() {},
+        addProxyMiner() {
+            return true;
+        },
+        adjustMinerDiff() {
+            return false;
+        },
+        clearWalletSessionTrust() {},
+        getThreadName() {
+            return "(Test) ";
+        },
+        formatCoinPort(coin) {
+            return coin === "" ? "XMR/39001" : `${coin}/39002`;
+        },
+        getLastMinerLogTime() {
+            return lastMinerLogTime;
+        },
+        setLastMinerLogTime(nextValue) {
+            clearObject(lastMinerLogTime);
+            Object.assign(lastMinerLogTime, nextValue);
+        }
+    });
+
+    const miner = {
+        payout: "wallet",
+        payout_div: null,
+        address: "wallet",
+        paymentID: null,
+        wallet_key: "wallet-key ",
+        poolTypeEnum: 0,
+        identifier: "worker-a",
+        logString: "wallet:worker-a",
+        proxy: false,
+        hashes: 0,
+        sendSameCoinJob() {
+            throw new Error("sendSameCoinJob should not be called for a valid share");
+        }
+    };
+
+    const submitAtHeight = (height, blockDiff, diff, nonce) => new Promise((resolve) => {
+        shareProcessor.processShare(miner, {
+            blob_type_num: 0,
+            difficulty: diff,
+            rewarded_difficulty: diff,
+            rewarded_difficulty2: diff,
+            norm_diff: diff,
+            coinHashFactor: 1,
+            extraNonce: 0,
+            height,
+            coin: ""
+        }, {
+            port: 39001,
+            coin: "",
+            idHash: `template-${height}`,
+            buffer: Buffer.alloc(32),
+            reserved_offset: 0,
+            height,
+            difficulty: blockDiff
+        }, {
+            nonce,
+            result: "f".repeat(64)
+        }, resolve);
+    });
+
+    try {
+        assert.equal(await submitAtHeight(101, 10000, 10, "00000001"), true);
+        fakeNow += 5000;
+        assert.equal(await submitAtHeight(102, 12000, 500, "00000002"), true);
+        fakeNow += 1000;
+        // A late H share arriving after H+1 must not pull the bucket back to H.
+        assert.equal(await submitAtHeight(101, 10000, 5, "00000003"), true);
+        assert.equal(databaseShares.length, 0, "height advance must not trigger extra LMDB flushes");
+
+        fakeNow += 61000;
+        assert.equal(scheduled.length, 1);
+        scheduled[0]();
+
+        assert.equal(databaseShares.length, 1);
+        assert.equal(databaseShares[0].height, 102);
+        assert.equal(databaseShares[0].payload.blockHeight, 102);
+        assert.equal(databaseShares[0].payload.blockDiff, 12000);
+        assert.equal(databaseShares[0].payload.shares2, 515);
+        assert.equal(databaseShares[0].payload.share_num, 3);
+    } finally {
+        shareProcessor.resetShareState();
+        Date.now = originalDateNow;
+        global.setTimeout = originalSetTimeout;
+    }
+});
 });
