@@ -315,6 +315,13 @@ function createPaymentEnvironment(options = {}) {
     };
 }
 
+function pplnsShare(paymentAddress, shares2, timestamp, overrides = {}) {
+    return {
+        paymentAddress, paymentID: null, poolType: 0, port: 18081,
+        raw_shares: shares2, share_num: 1, shares2, timestamp, ...overrides
+    };
+}
+
 function sortRows(rows) {
     return rows.slice().sort(function (left, right) {
         const leftKey = `${left.hex  }:${  left.payment_address  }:${  left.payment_id || ""}`;
@@ -382,6 +389,79 @@ test.describe("block_manager payments", { concurrency: false }, () => {
         assert.equal(env.lmdbState.openReaders, 0);
         assert.equal(env.lmdbState.cursorCloses, 2);
         assert.equal(env.lmdbState.txnAborts, 2);
+    });
+
+    test("payout credits weighted work across heights up to the window limit", async () => {
+        const env = createPaymentEnvironment({
+            shareMulti: 2,
+            shareEntries: [
+                { height: 103, shares: [pplnsShare("later", 20, 5000)] },
+                { height: 102, shares: [pplnsShare("miner-a", 25, 4000, { raw_shares: 50 })] },
+                { height: 101, shares: [pplnsShare("miner-b", 25, 3000, { port: 28081 })] },
+                { height: 100, shares: [
+                    pplnsShare("miner-a", 60, 2000),
+                    pplnsShare("older", 20, 1000, { port: 38081 })
+                ] }
+            ]
+        });
+        const runtime = env.runtime();
+
+        // The 2 x 50 window includes 25 + 25 + only 50 of the oldest 60 units.
+        assert.equal(await runtime.preCalculatePPLNSPayments(["weighted"], 102, 50, false), true);
+        assertApproxRows(env.getBlockBalanceRows(), [
+            { hex: "weighted", payment_address: "miner-a", payment_id: null, amount: 0.75 },
+            { hex: "weighted", payment_address: "miner-b", payment_id: null, amount: 0.25 }
+        ]);
+        assert.equal(await runtime.doPPLNSPayments("weighted", 1000, 18081, 5000), true);
+        assert.deepEqual(sortRows(env.getBalances()).map(row => [row.payment_address, row.amount]), [
+            ["miner-a", 750], ["miner-b", 250]
+        ]);
+        assert.equal(env.cacheState.get("pplns_window_time"), 2);
+        assert.deepEqual({ ...env.cacheState.get("pplns_port_shares") }, { 18081: 0.75, 28081: 0.25 });
+    });
+
+    test("a short window preserves relative work and rounds each credit down to whole units", async () => {
+        const env = createPaymentEnvironment({
+            shareEntries: [{ height: 1, shares: [
+                pplnsShare("miner-a", 10, 2000),
+                pplnsShare("miner-b", 30, 1000)
+            ] }]
+        });
+        const runtime = env.runtime();
+
+        assert.equal(await runtime.preCalculatePPLNSPayments(["short"], 1, 100, false), true);
+        assertApproxRows(env.getBlockBalanceRows(), [
+            { hex: "short", payment_address: "miner-a", payment_id: null, amount: 0.25 },
+            { hex: "short", payment_address: "miner-b", payment_id: null, amount: 0.75 }
+        ]);
+        assert.equal(await runtime.doPPLNSPayments("short", 103, 18081, 3000), true);
+        assert.deepEqual(sortRows(env.getBalances()).map(row => [row.payment_address, row.amount]), [
+            ["miner-a", 25], ["miner-b", 77]
+        ]);
+        assert.equal(env.getPaidBlocks()[0].amount, 103);
+    });
+
+    test("precalc splits an exact PPLNS window across miners and fee recipients", async () => {
+        const env = createPaymentEnvironment({
+            pplnsFee: 10,
+            devDonation: 20,
+            poolDevDonation: 30,
+            shareEntries: [{ height: 100, shares: [
+                pplnsShare("miner-a", 40, 1000),
+                pplnsShare("miner-b", 60, 900)
+            ] }]
+        });
+        const runtime = env.runtime();
+
+        // Miners keep 90% of their work. Of the 10 fee units, 2 and 3 go to developers.
+        assert.equal(await runtime.preCalculatePPLNSPayments(["exact"], 100, 100, false), true);
+        assertApproxRows(env.getBlockBalanceRows(), [
+            { hex: "exact", payment_address: "miner-a", payment_id: null, amount: 0.36 },
+            { hex: "exact", payment_address: "miner-b", payment_id: null, amount: 0.54 },
+            { hex: "exact", payment_address: "pool-fee", payment_id: null, amount: 0.05 },
+            { hex: "exact", payment_address: "coin-dev", payment_id: null, amount: 0.02 },
+            { hex: "exact", payment_address: "pool-dev", payment_id: null, amount: 0.03 }
+        ]);
     });
 
     test("precalc closes LMDB readers after share decode errors", async () => {
