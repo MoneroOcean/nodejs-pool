@@ -1463,4 +1463,102 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
         assert.equal(submitted.params.mining_job.cert_version, 4);
         assert.deepEqual(submitted.params.mining_job.ancestor_headers, [parentBase64]);
     });
+
+    test("rejects Pearl V3 MoE proofs before dedup, trust, and verifier while keeping V3 dense and V4 MoE working", () => {
+        const header = Buffer.alloc(pearl.PEARL_HEADER_BYTES);
+        header.writeUInt32LE(0x1f00ffff, 72);
+        const headerBase64 = header.toString("base64");
+        const parsedHeader = pearl.parseMiningHeader(headerBase64);
+        const v3SolutionData = Buffer.from([1, ...Buffer.alloc(32, 0x33)]);
+        const v3SolutionId = pearlSolutionIdFromData(v3SolutionData);
+        const v4SolutionData = Buffer.from([2, ...Buffer.alloc(32, 0x44)]);
+        const v4SolutionId = pearlSolutionIdFromData(v4SolutionData);
+        const proof = Buffer.from("pearl-moe-proof");
+
+        const v3Job = {
+            id: "v3-job-moe",
+            difficulty: 10000,
+            cert_version: 3,
+            incomplete_header_bytes: headerBase64,
+            targetHex: parsedHeader.targetHex,
+            targetDecimal: parsedHeader.targetDecimal
+        };
+        const v3MoeCoinFuncs = {
+            pearlSolutionId() {
+                return { valid: true, solution_id: v3SolutionId, config: { ...validPearlVerifierConfig(128), moe: true } };
+            },
+            pearlSolutionIdFromData,
+            verifyPearlAsync() {
+                assert.fail("V3 MoE proofs must be rejected before calling verifyPearlAsync");
+            }
+        };
+
+        // 1. V3 MoE proof is rejected during submit validation and submission-key extraction.
+        const moeParams = { job_id: v3Job.id, plain_proof: proof.toString("base64"), jackpot: "00".repeat(32), adjustment_factor: 128 };
+        assert.equal(
+            pearlProfile.pool.validateSubmitParams({ params: moeParams, coinFuncs: v3MoeCoinFuncs, job: v3Job }),
+            false
+        );
+        assert.equal(
+            pearlProfile.pool.submissionKey({ params: moeParams, coinFuncs: v3MoeCoinFuncs, job: v3Job }),
+            ""
+        );
+
+        // 2. V3 MoE proof is also rejected inside verifySpecialShare before trusted-share or async verifier paths.
+        let v3MoeTrusted = false;
+        const v3MoeResults = [];
+        assert.equal(pearlProfile.pool.verifySpecialShare({
+            blockTemplate: { header: headerBase64, target: parsedHeader.targetDecimal, height: 164400 },
+            params: { plain_proof: proof, jackpot: "00".repeat(32), adjustment_factor: 128 },
+            job: v3Job,
+            miner: { payout: "miner" },
+            coinFuncs: v3MoeCoinFuncs,
+            invalidShare() { return false; },
+            processShareCB(res) { v3MoeResults.push(res); },
+            tryTrustedShare() {
+                v3MoeTrusted = true;
+                return true;
+            },
+            verifyShareCB() {
+                assert.fail("V3 MoE proof must never be credited");
+            }
+        }), true);
+        assert.equal(v3MoeTrusted, false);
+        assert.deepEqual(v3MoeResults, [false]);
+
+        // 3. V3 dense proof (moe: false) still validates and keys normally.
+        const v3DenseCoinFuncs = {
+            pearlSolutionId() {
+                return { valid: true, solution_id: v3SolutionId, config: { ...validPearlVerifierConfig(128), moe: false } };
+            },
+            pearlSolutionIdFromData
+        };
+        const denseParams = { job_id: v3Job.id, plain_proof: proof.toString("base64") };
+        assert.equal(
+            pearlProfile.pool.validateSubmitParams({ params: denseParams, coinFuncs: v3DenseCoinFuncs, job: v3Job }),
+            true
+        );
+        assert.equal(
+            pearlProfile.pool.submissionKey({ params: denseParams, coinFuncs: v3DenseCoinFuncs, job: v3Job }),
+            v3SolutionId
+        );
+
+        // 4. V4 MoE proof (cert_version: 4, moe: true) remains accepted (V4 enforces strictly increasing routing).
+        const v4Job = { ...v3Job, id: "v4-job-moe", cert_version: 4 };
+        const v4MoeCoinFuncs = {
+            pearlSolutionId() {
+                return { valid: true, solution_id: v4SolutionId, config: { ...validPearlVerifierConfig(262144), moe: true } };
+            },
+            pearlSolutionIdFromData
+        };
+        const v4MoeParams = { job_id: v4Job.id, plain_proof: proof.toString("base64") };
+        assert.equal(
+            pearlProfile.pool.validateSubmitParams({ params: v4MoeParams, coinFuncs: v4MoeCoinFuncs, job: v4Job }),
+            true
+        );
+        assert.equal(
+            pearlProfile.pool.submissionKey({ params: v4MoeParams, coinFuncs: v4MoeCoinFuncs, job: v4Job }),
+            v4SolutionId
+        );
+    });
 });
