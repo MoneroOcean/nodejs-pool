@@ -1401,4 +1401,95 @@ test("share accumulator advances height monotonically without extra flushes acro
         global.setTimeout = originalSetTimeout;
     }
 });
+
+test("rejects method submit for named-submit Pearl jobs before running native identity work", () => {
+    const previousCoinFuncs = global.coinFuncs;
+    const previousConfig = global.config;
+    try {
+        let nativeIdentityCalls = 0;
+        global.config = { pool: { targetTime: 30 } };
+        global.coinFuncs = {
+            getJobProfile() {
+                return pearlProfile;
+            },
+            pearlSolutionId() {
+                nativeIdentityCalls += 1;
+                return { valid: false };
+            }
+        };
+
+        const { state, retention, touchTimedEntry } = createPoolState();
+        state.activeBlockTemplates["PRL"] = { idHash: "prl-tpl-1", timeCreated: Date.now() };
+        state.lastCoinHashFactorMM["PRL"] = 1;
+
+        let shareCalls = 0;
+        let invalidShareCalls = 0;
+        const protocolHandler = createProtocolHandler({
+            debug() {},
+            retention,
+            state,
+            touchTimedEntry,
+            utils: {
+                getNewId() { return "unused"; },
+                getNewEthExtranonceId() { return 1; },
+                ethExtranonce() { return "abcd"; }
+            },
+            createMiner() { throw new Error("unexpected createMiner"); },
+            addProxyMiner() { return true; },
+            adjustMinerDiff() { return false; },
+            shareProcessor: {
+                processShare() { shareCalls += 1; }
+            },
+            removeMiner() {},
+            processSend() {}
+        });
+
+        const job = {
+            id: "prl-job-1",
+            coin: "PRL",
+            blob_type_num: 109,
+            blockHash: "prl-tpl-1",
+            difficulty: 1000,
+            coinHashFactor: 1,
+            submissions: new Map()
+        };
+        const miner = {
+            id: "prl-miner",
+            payout: "prl-wallet",
+            logString: "prl-wallet:worker",
+            proxy: false,
+            validJobs: { toarray() { return [job]; } },
+            hasSubmittedValidShare: false,
+            invalidJobIdCount: 0,
+            touchProtocolActivity() {},
+            touchValidShare() {},
+            checkBan() { return false; },
+            storeInvalidShare() { invalidShareCalls += 1; },
+            sendSameCoinJob() {}
+        };
+        state.activeMiners.set(miner.id, miner);
+
+        const replies = [];
+        protocolHandler(
+            { miner_id: miner.id },
+            1,
+            "submit",
+            { id: miner.id, job_id: job.id, plain_proof: Buffer.from("proof").toString("base64") },
+            "127.0.0.2",
+            { port: 39002, portType: "pplns" },
+            (error, result) => { replies.push({ error, result }); },
+            () => {},
+            () => {}
+        );
+
+        assert.equal(nativeIdentityCalls, 0);
+        assert.equal(shareCalls, 0);
+        assert.equal(invalidShareCalls, 1);
+        assert.equal(replies.length, 1);
+        assert.equal(replies[0].error, "Invalid job params");
+    } finally {
+        global.coinFuncs = previousCoinFuncs;
+        global.config = previousConfig;
+    }
+});
 });

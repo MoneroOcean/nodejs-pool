@@ -1386,10 +1386,32 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
         assert.deepEqual(templateResult.ancestor_headers, [parentBase64]);
         assert.deepEqual(templateResult.ancestor_headers_hex, [parentHex]);
 
-        // buildPearlJobPayload emits V4 fields with compact-floored share target.
+        // coinFuncs.BlockTemplate must preserve validated V4 ancestor_headers for buildPearlJobPayload.
+        const previousConfig = global.config;
+        const previousCoinFuncs = global.coinFuncs;
+        let workerTemplate;
+        try {
+            global.config = previousConfig || { daemon: { port: 18081 }, general: { testnet: false } };
+            const Coin = require("../../../lib/coins/index.js");
+            const coinRuntime = new Coin({});
+            coinRuntime.uniqueWorkerId = PEARL_GATEWAY_WORKER_ID;
+            global.coinFuncs = coinRuntime;
+            workerTemplate = new coinRuntime.BlockTemplate({ ...templateResult, port: pearl.PEARL_PORT });
+            assert.throws(
+                () => new coinRuntime.BlockTemplate({ ...templateResult, port: pearl.PEARL_PORT, ancestor_headers: undefined }),
+                /Invalid Pearl V4 worker template ancestor headers/
+            );
+        } finally {
+            global.coinFuncs = previousCoinFuncs;
+            global.config = previousConfig;
+        }
+        assert.deepEqual(workerTemplate.ancestor_headers, [parentBase64]);
+        assert.deepEqual(workerTemplate.ancestor_headers_hex, [parentHex]);
+
+        // buildPearlJobPayload emits V4 fields with compact-floored share target from the constructed BlockTemplate.
         const newJob = { id: "v4-job-1" };
         const payload = pearlProfile.pool.buildJobPayload({
-            blockTemplate: templateResult,
+            blockTemplate: workerTemplate,
             coinDiff: 1.5,
             newJob
         });
@@ -1408,7 +1430,7 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
         const proof = Buffer.from("pearl-v4-proof");
         const seen = { identityVersion: null, verifyVersion: null, verified: [], invalid: [] };
         const shareCtx = {
-            blockTemplate: { header: headerBase64, target: templateResult.target, height: 501 },
+            blockTemplate: { header: workerTemplate.header, target: workerTemplate.target, height: 501 },
             params: { plain_proof: proof },
             job: { ...newJob, difficulty: 1.5 },
             miner: { payout: "miner" },
@@ -1560,5 +1582,67 @@ test.describe("pool coin helpers: Pearl", { concurrency: false }, () => {
             pearlProfile.pool.submissionKey({ params: v4MoeParams, coinFuncs: v4MoeCoinFuncs, job: v4Job }),
             v4SolutionId
         );
+    });
+
+    test("clamps high targets in targetFloorToCompact and preserves mainnet block winners when share target overflows", () => {
+        const maxCompact = { target: 0x007fffffn << 232n, compact: 0x207fffff };
+        assert.deepEqual(pearl.targetFloorToCompact(pearl.UINT256_MAX), maxCompact);
+        assert.deepEqual(pearl.targetFloorToCompact(1n << 255n), maxCompact);
+
+        // Low share difficulty (coinDiff=1 -> shareTarget * 262144 > UINT256_MAX) with a genuine network winner.
+        const header = Buffer.alloc(pearl.PEARL_HEADER_BYTES);
+        const netTarget = pearl.targetForDifficulty(1000000);
+        header.writeUInt32LE(pearl.targetToCompact(netTarget.target), 72);
+        const headerBase64 = header.toString("base64");
+        const shareTarget = pearl.targetForDifficulty(1);
+        const v4SolutionData = Buffer.from([2, ...Buffer.alloc(32, 0x88)]);
+        const v4SolutionId = pearlSolutionIdFromData(v4SolutionData);
+        const proof = Buffer.from("winning-low-diff-proof");
+
+        for (const withClaim of [false, true]) {
+            const verified = [];
+            const rejected = [];
+            const params = withClaim
+                ? { plain_proof: proof, jackpot: "00".repeat(32), adjustment_factor: 262144 }
+                : { plain_proof: proof };
+            assert.equal(pearlProfile.pool.verifySpecialShare({
+                blockTemplate: { header: headerBase64, target: netTarget.targetDecimal, height: 600 },
+                params,
+                job: {
+                    id: "v4-low-diff-job",
+                    difficulty: 1,
+                    cert_version: 4,
+                    incomplete_header_bytes: headerBase64,
+                    targetHex: shareTarget.targetHex,
+                    targetDecimal: shareTarget.targetDecimal
+                },
+                miner: { payout: "miner" },
+                coinFuncs: {
+                    pearlSolutionId() {
+                        return { valid: true, solution_id: v4SolutionId, config: validPearlVerifierConfig(262144) };
+                    },
+                    pearlSolutionIdFromData,
+                    verifyPearlAsync(_h, _p, _t, _m, cb) {
+                        cb({
+                            valid: true,
+                            full: true,
+                            candidate: false,
+                            jackpot: "00".repeat(32),
+                            proof_id: "66".repeat(32),
+                            solution_data: v4SolutionData.toString("hex"),
+                            config: validPearlVerifierConfig(262144)
+                        });
+                    }
+                },
+                invalidShare() { return false; },
+                processShareCB(res) { rejected.push(res); },
+                addWalletTrust() {},
+                verifyShareCB(...args) { verified.push(args); }
+            }), true);
+            assert.equal(rejected.length, 0);
+            assert.equal(verified.length, 1);
+            assert.equal(verified[0][4], true);
+            assert.equal(verified[0][5], true);
+        }
     });
 });
