@@ -1614,3 +1614,12 @@ test("ETH block lookup rejects incomplete header replies without scanning uncles
         global.support.rpcPortDaemon2 = original;
     }
 });
+
+test("low-difficulty grin/c29 coin profiles enforce integerDifficulty", () => {
+    const coin = global.coinFuncs.__realCoinFuncs;
+    for (const symbol of ["XMV", "XWP", "TUBE", "XTM-C"]) {
+        const profile = coin.getPoolProfile(symbol);
+        assert.ok(profile && profile.pool, `${symbol} profile should exist`);
+        assert.equal(profile.pool.integerDifficulty, true, `${symbol} must floor share difficulty to integers`);
+    }
+});

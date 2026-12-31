@@ -129,3 +129,24 @@ test("daemon updater installs the same inline Tari peer purge without restarting
     assert.match(updater, /systemctl daemon-reload/);
     assert.doesNotMatch(updater, /systemctl (?:restart|start|stop) xtm/);
 });
+
+test("deployment base.sql uses case-sensitive utf8_bin collation on Base58 address columns", () => {
+    const schema = fs.readFileSync(path.join(__dirname, "../deployment/base.sql"), "utf8");
+    const required = [
+        ["balance", "payment_address"],
+        ["block_balance", "payment_address"],
+        ["bans", "mining_address"],
+        ["payments", "payment_address"],
+        ["payment_batch_items", "payment_address"],
+        ["users", "username"]
+    ];
+    for (const [table, column] of required) {
+        const tableMatch = schema.match(new RegExp(`CREATE TABLE \`${table}\` \\(([\\s\\S]*?)\\) ENGINE=InnoDB`));
+        assert.ok(tableMatch, `expected CREATE TABLE \`${table}\` in deployment/base.sql`);
+        assert.match(
+            tableMatch[1],
+            new RegExp(`\`${column}\`\\s+varchar\\(\\d+\\)\\s+COLLATE utf8_bin\\b`),
+            `${table}.${column} must use COLLATE utf8_bin`
+        );
+    }
+});

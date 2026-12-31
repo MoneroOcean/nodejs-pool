@@ -167,6 +167,7 @@ export interface PoolMiner extends PoolMinerView {
     portType: string | number;
     protocol: string;
     login_extensions: string[];
+    login_completed?: boolean;
     submit_result: boolean;
     validJobs: PoolJobBuffer;
     cachedJob: PoolJobPayload | null;

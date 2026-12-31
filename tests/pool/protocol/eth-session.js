@@ -5,6 +5,7 @@ const test = require("node:test");
 const {
     MAIN_PORT,
     ETH_PORT,
+    ERG_PORT,
     MAIN_WALLET,
     ETH_WALLET,
     VALID_RESULT,
@@ -469,6 +470,282 @@ test("eth subscribe reserves unique extranonces before authorize", async () => {
         assert.equal(runtime.getState().activeMiners.get(attackerSocket.miner_id).eth_extranonce, "0007");
         assert.equal(runtime.getState().activeMiners.get(victimSocket.miner_id).eth_extranonce, "0008");
     } finally {
+        await runtime.stop();
+    }
+});
+
+test("non-mo-native miners starting on XMR stay on XMR and cannot bypass shared-nonce extranonce prefix checks", async () => {
+    const { runtime, database } = await startHarness({
+        uniqueWorkerId: 5,
+        uniqueWorkerIdBits: 4,
+        coinHashFactors: { ERG: 1 },
+        templates: [
+            createBaseTemplate({ coin: "", port: MAIN_PORT, height: 100, difficulty: 1000000 }),
+            {
+                coin: "ERG",
+                port: ERG_PORT,
+                height: 200,
+                difficulty: 1000000000000,
+                hash: "aa".repeat(32),
+                hash2: "bb".repeat(32),
+                coinHashFactor: 1,
+                isHashFactorChange: false
+            }
+        ]
+    });
+    const origSlowHashBuffAsync = global.coinFuncs.slowHashBuffAsync;
+    global.coinFuncs.slowHashBuffAsync = function (_blob, _bt, _wallet, cb) {
+        // Difficulty ~4.29e9: above ERG share diff (~4.29e7) and below blockTemplate.difficulty (1e12).
+        cb([Buffer.alloc(32, 0), Buffer.from(`00000000${"ff".repeat(28)}`, "hex")]);
+    };
+
+    try {
+        // 1. Legacy non-mo-native miner logs in on rx/0 while also advertising autolykos2.
+        const legacySocket = {};
+        const legacyLogin = invokePoolMethod({
+            socket: legacySocket,
+            id: 70,
+            method: "login",
+            params: {
+                login: MAIN_WALLET,
+                pass: "legacy-switch",
+                algo: ["rx/0", "autolykos2"],
+                "algo-perf": { "rx/0": 1000, autolykos2: 1 }
+            }
+        });
+        assert.equal(legacyLogin.replies[0].error, null);
+        const legacyMiner = runtime.getState().activeMiners.get(legacySocket.miner_id);
+        assert.equal(legacyMiner.curr_coin, "");
+        assert.equal(legacyMiner.login_completed, true);
+        assert.equal(legacyMiner.eth_extranonce, undefined);
+
+        // Even when autolykos2 is reported as much more profitable, selectBestCoin keeps legacy miner on rx/0.
+        const legacySwitchWithXmr = invokePoolMethod({
+            socket: legacySocket,
+            id: 71,
+            method: "getjob",
+            params: {
+                id: legacySocket.miner_id,
+                algo: ["rx/0", "autolykos2"],
+                "algo-perf": { "rx/0": 1, autolykos2: 1000000 }
+            }
+        });
+        assert.equal(legacySwitchWithXmr.replies[0].error, null);
+        assert.equal(legacyMiner.curr_coin, "");
+        assert.equal(legacyMiner.validJobs.toarray().some((job) => job.coin === "ERG"), false);
+
+        // Trying to drop rx/0 and switch solely to autolykos2 yields no ERG job.
+        const legacyErgOnly = invokePoolMethod({
+            socket: legacySocket,
+            id: 72,
+            method: "getjob",
+            params: {
+                id: legacySocket.miner_id,
+                algo: ["autolykos2"],
+                "algo-perf": { autolykos2: 1000000 }
+            }
+        });
+        assert.equal(legacyErgOnly.replies[0].result, undefined);
+        assert.equal(legacyMiner.validJobs.toarray().some((job) => job.coin === "ERG"), false);
+
+        // Layer 2: getCoinJob refuses to issue a sharedTemplateNonces job when eth_extranonce is missing or empty.
+        const ergParams = {
+            bt: runtime.getState().activeBlockTemplates.ERG,
+            coinHashFactor: 1,
+            algo_name: "autolykos2"
+        };
+        assert.equal(legacyMiner.getCoinJob("ERG", ergParams), null);
+        legacyMiner.eth_extranonce = "";
+        assert.equal(legacyMiner.getCoinJob("ERG", ergParams), null);
+
+        // Layer 1: fail closed on submit if a sharedTemplateNonces job somehow lacks a non-empty extraNonce.
+        legacyMiner.hasSubmittedValidShare = true;
+        const syntheticJob = {
+            id: "synthetic-erg-missing-xn",
+            coin: "ERG",
+            blob_type_num: global.coinFuncs.portBlobType(ERG_PORT),
+            blockHash: runtime.getState().activeBlockTemplates.ERG.idHash,
+            height: 200,
+            difficulty: 42949672.96,
+            norm_diff: 42949672.96,
+            coinHashFactor: 1,
+            hashesPerDifficulty: 1,
+            coinDifficultyFactor: 1,
+            submissions: new Map(),
+            usesProxyNonce: false
+        };
+        legacyMiner.validJobs.enq(syntheticJob);
+        const failClosedUndefined = invokePoolMethod({
+            socket: legacySocket,
+            id: 73,
+            method: "mining.submit",
+            params: [MAIN_WALLET, syntheticJob.id, "deadbeef00000001"]
+        });
+        assert.deepEqual(failClosedUndefined.replies, [{ error: "Duplicate share", result: undefined }]);
+        syntheticJob.extraNonce = "";
+        const failClosedEmpty = invokePoolMethod({
+            socket: legacySocket,
+            id: 74,
+            method: "mining.submit",
+            params: [MAIN_WALLET, syntheticJob.id, "deadbeef00000002"]
+        });
+        assert.deepEqual(failClosedEmpty.replies, [{ error: "Duplicate share", result: undefined }]);
+        assert.equal(runtime.getState().shareStats.normalShares, 0);
+        assert.ok(database.invalidShares.length >= 1);
+
+        // 2. mo-native miner starting on XMR CAN switch to ERG, receives eth_extranonce, and enforces its prefix.
+        const nativeSocket = {};
+        const nativeLogin = invokePoolMethod({
+            socket: nativeSocket,
+            id: 80,
+            method: "login",
+            params: {
+                login: MAIN_WALLET,
+                pass: "native-switch",
+                extensions: ["mo-native", "submit-result"],
+                algo: ["rx/0", "autolykos2"],
+                "algo-perf": { "rx/0": 1000, autolykos2: 1 }
+            }
+        });
+        assert.equal(nativeLogin.replies[0].error, null);
+        const nativeMiner = runtime.getState().activeMiners.get(nativeSocket.miner_id);
+        assert.equal(nativeMiner.curr_coin, "");
+        assert.equal(nativeMiner.eth_extranonce, undefined);
+
+        const nativeSwitch = invokePoolMethod({
+            socket: nativeSocket,
+            id: 81,
+            method: "getjob",
+            params: {
+                id: nativeSocket.miner_id,
+                algo: ["autolykos2"],
+                "algo-perf": { autolykos2: 1000000 }
+            }
+        });
+        assert.equal(nativeSwitch.replies[0].error, null);
+        assert.equal(nativeMiner.curr_coin, "ERG");
+        assert.match(nativeMiner.eth_extranonce, /^[0-9a-f]{4}$/);
+        const nativeErgJob = nativeMiner.validJobs.toarray().find((job) => job.coin === "ERG");
+        assert.equal(nativeErgJob.extraNonce, nativeMiner.eth_extranonce);
+
+        nativeMiner.hasSubmittedValidShare = true;
+        const foreignPrefix = nativeMiner.eth_extranonce === "dead" ? "beef" : "dead";
+        const nativeForeignSubmit = invokePoolMethod({
+            socket: nativeSocket,
+            id: 82,
+            method: "mining.submit",
+            params: [MAIN_WALLET, nativeErgJob.id, `${foreignPrefix}000000000001`]
+        });
+        assert.deepEqual(nativeForeignSubmit.replies, [{ error: "Duplicate share", result: undefined }]);
+
+        const nativeValidSubmit = invokePoolMethod({
+            socket: nativeSocket,
+            id: 83,
+            method: "mining.submit",
+            params: [MAIN_WALLET, nativeErgJob.id, `${nativeMiner.eth_extranonce}000000000001`]
+        });
+        assert.deepEqual(nativeValidSubmit.replies, [{ error: null, result: true }]);
+
+        // 3. Direct non-mo-native ERG login still succeeds and enforces its assigned extranonce.
+        const directErgSocket = {};
+        const directErgLogin = invokePoolMethod({
+            socket: directErgSocket,
+            id: 90,
+            method: "login",
+            params: {
+                login: MAIN_WALLET,
+                pass: "direct-erg-login",
+                algo: ["autolykos2"],
+                "algo-perf": { autolykos2: 1 }
+            }
+        });
+        assert.equal(directErgLogin.replies[0].error, null);
+        assert.match(directErgLogin.replies[0].result.extra_nonce, /^[0-9a-f]{4}$/);
+        const directErgMiner = runtime.getState().activeMiners.get(directErgSocket.miner_id);
+        assert.equal(directErgMiner.curr_coin, "ERG");
+        assert.equal(directErgMiner.login_completed, true);
+        assert.equal(directErgMiner.eth_extranonce, directErgLogin.replies[0].result.extra_nonce);
+    } finally {
+        global.coinFuncs.slowHashBuffAsync = origSlowHashBuffAsync;
+        await runtime.stop();
+    }
+});
+
+test("re-delivering an identical raw RPC template preserves templateSubmissions and blocks replay", async () => {
+    const { runtime } = await startHarness({
+        uniqueWorkerId: 5,
+        uniqueWorkerIdBits: 4,
+        coinHashFactors: { ERG: 1 },
+        templates: [createBaseTemplate({ coin: "", port: MAIN_PORT, height: 100, difficulty: 1000000 })]
+    });
+    const origSlowHashBuffAsync = global.coinFuncs.slowHashBuffAsync;
+    global.coinFuncs.slowHashBuffAsync = function (_blob, _bt, _wallet, cb) {
+        cb([Buffer.alloc(32, 0), Buffer.from(`00000000${"ff".repeat(28)}`, "hex")]);
+    };
+
+    try {
+        const rawErgTemplate = {
+            coin: "ERG",
+            port: ERG_PORT,
+            height: 200,
+            difficulty: 1000000000000,
+            hash: "aa".repeat(32),
+            hash2: "bb".repeat(32),
+            coinHashFactor: 1,
+            isHashFactorChange: false
+        };
+        runtime.setTemplate(rawErgTemplate);
+
+        const socket = {};
+        invokePoolMethod({
+            socket,
+            id: 100,
+            method: "login",
+            params: {
+                login: MAIN_WALLET,
+                pass: "replay-same-template",
+                extensions: ["mo-native"],
+                algo: ["autolykos2"],
+                "algo-perf": { autolykos2: 1 }
+            }
+        });
+        const miner = runtime.getState().activeMiners.get(socket.miner_id);
+        const firstJob = miner.validJobs.toarray().find((job) => job.coin === "ERG");
+        const nonce = `${miner.eth_extranonce}000000000001`;
+
+        const firstSubmit = invokePoolMethod({
+            socket,
+            id: 101,
+            method: "mining.submit",
+            params: [MAIN_WALLET, firstJob.id, nonce]
+        });
+        assert.deepEqual(firstSubmit.replies, [{ error: null, result: true }]);
+
+        // Re-deliver the exact same raw RPC template (which has no idHash property) with a factor bump.
+        const templateBefore = runtime.getState().activeBlockTemplates.ERG;
+        runtime.setTemplate({ ...rawErgTemplate, coinHashFactor: 2, isHashFactorChange: true });
+        const templateAfter = runtime.getState().activeBlockTemplates.ERG;
+        assert.equal(templateAfter, templateBefore);
+        assert.equal(templateAfter.coinHashFactor, 2);
+        assert.equal(templateAfter.templateSubmissions.has(nonce), true);
+
+        // Request a new job_id on the same template and attempt to replay the already-credited nonce.
+        invokePoolMethod({ socket, id: 102, method: "getjob", params: { id: socket.miner_id } });
+        const secondJob = miner.validJobs.toarray().at(-1);
+        assert.notEqual(secondJob.id, firstJob.id);
+        assert.equal(secondJob.blockHash, firstJob.blockHash);
+        assert.equal(secondJob.coinHashFactor, 2);
+
+        const replaySubmit = invokePoolMethod({
+            socket,
+            id: 103,
+            method: "mining.submit",
+            params: [MAIN_WALLET, secondJob.id, nonce]
+        });
+        assert.deepEqual(replaySubmit.replies, [{ error: "Duplicate share", result: undefined }]);
+        assert.equal(runtime.getState().shareStats.normalShares, 1);
+    } finally {
+        global.coinFuncs.slowHashBuffAsync = origSlowHashBuffAsync;
         await runtime.stop();
     }
 });

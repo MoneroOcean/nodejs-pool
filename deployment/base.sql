@@ -5,7 +5,7 @@ ALTER DATABASE pool DEFAULT CHARACTER SET utf8 COLLATE utf8_general_ci;
 CREATE TABLE `balance` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `last_edited` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  `payment_address` varchar(128) DEFAULT NULL,
+  `payment_address` varchar(128) COLLATE utf8_bin DEFAULT NULL,
   `payment_id` varchar(128) DEFAULT NULL,
   `pool_type` varchar(64) DEFAULT NULL,
   `amount` bigint(26) DEFAULT '0',
@@ -29,7 +29,7 @@ CREATE TABLE `paid_blocks` (
 CREATE TABLE `block_balance` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `hex` varchar(128) NOT NULL,
-  `payment_address` varchar(128) DEFAULT NULL,
+  `payment_address` varchar(128) COLLATE utf8_bin DEFAULT NULL,
   `payment_id` varchar(128) DEFAULT NULL,
   `amount` float(53) DEFAULT NULL,
   PRIMARY KEY (`id`),
@@ -67,7 +67,7 @@ CREATE TABLE `payments` (
   `unlocked_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `paid_time` timestamp NOT NULL DEFAULT '1970-01-01 00:00:01',
   `pool_type` varchar(64) DEFAULT NULL,
-  `payment_address` varchar(125) DEFAULT NULL,
+  `payment_address` varchar(125) COLLATE utf8_bin DEFAULT NULL,
   `transaction_id` int(11) DEFAULT NULL COMMENT 'Transaction ID in the transactions table',
   `amount` bigint(20) DEFAULT NULL,
   `block_id` int(11) DEFAULT NULL,
@@ -109,7 +109,7 @@ CREATE TABLE `payment_batch_items` (
   `balance_id` int(11) NOT NULL,
   `destination_order` int(11) NOT NULL,
   `pool_type` varchar(64) DEFAULT NULL,
-  `payment_address` varchar(128) DEFAULT NULL,
+  `payment_address` varchar(128) COLLATE utf8_bin DEFAULT NULL,
   `gross_amount` bigint(26) NOT NULL DEFAULT '0',
   `net_amount` bigint(26) NOT NULL DEFAULT '0',
   `fee_amount` bigint(26) NOT NULL DEFAULT '0',
@@ -175,7 +175,7 @@ CREATE TABLE `transactions` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 CREATE TABLE `users` (
   `id` int(11) unsigned NOT NULL AUTO_INCREMENT,
-  `username` varchar(256) NOT NULL,
+  `username` varchar(256) COLLATE utf8_bin NOT NULL,
   `pass` varchar(64) DEFAULT NULL,
   `email` varchar(256) DEFAULT NULL,
   `payout_threshold` bigint(16) DEFAULT '0',

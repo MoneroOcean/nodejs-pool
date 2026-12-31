@@ -74,6 +74,81 @@ test("worker startup rejects invalid database IDs and exhausted extranonce capac
     }
 });
 
+test("worker startup uses a fixed extranonce worker bit width when max_pool_worker_num is unset", async () => {
+    const saved = {
+        config: global.config, mysql: global.mysql, coinFuncs: global.coinFuncs,
+        setInterval, setTimeout, exit: process.exit, log: console.log, error: console.error
+    };
+    const observed = [];
+    try {
+        for (const [id, maxId] of [[1, 4], [5, 8]]) {
+            const state = {
+                threadName: "", ipWhitelist: {}, walletLastCheckTime: {}, lastMinerLogTime: {},
+                lastMinerNotifyTime: {}, minerAgents: {}, bannedAddresses: {}, notifyAddresses: {},
+                walletTrust: {}, walletLastSeeTime: {}, walletDebug: {}, bannedTmpIPs: {},
+                bannedTmpWallets: {}, bannedBigTmpWallets: {}, freeEthExtranonces: [],
+                newCoinHashFactor: {}, lastCoinHashFactor: {}, lastCoinHashFactorMM: {}
+            };
+            global.config = {
+                pool_id: 1, worker_num: 1,
+                pool: {retargetTime: 30}, ports: [{}], daemon: {enableAlgoSwitching: false},
+                general: {adminEmail: ""}, bind_ip: "", hostname: ""
+            };
+            global.mysql = {
+                query(sql) {
+                    return Promise.resolve(sql.includes("MAX(id)") ? [{maxId}] : sql.startsWith("SELECT id") ? [{id}] : []);
+                }
+            };
+            global.coinFuncs = {uniqueWorkerId: 0, uniqueWorkerIdBits: 0};
+            global.setInterval = () => null;
+            global.setTimeout = () => null;
+            process.exit = code => { throw new Error(`unexpected exit ${code}`); };
+            console.log = () => {};
+            console.error = () => {};
+
+            const missingFile = Object.assign(new Error("missing"), {code: "ENOENT"});
+            const fakeFs = Object.assign(Object.create(fs), {
+                readFileSync() { throw missingFile; },
+                readFile(_fileName, _encoding, callback) { queueMicrotask(() => callback(missingFile)); },
+                access(_fileName, _mode, callback) { callback(missingFile); },
+                writeFile(_fileName, _contents, callback) { callback(null); }
+            });
+            createLifecycle({
+                cluster: {worker: {id}},
+                fs: fakeFs,
+                os: {cpus: () => []},
+                pruneTimedEntries() {},
+                retention: {walletCheck: 0, minerLog: 0, minerNotify: 0, minerAgents: 0},
+                state,
+                minerRegistry: {checkAliveMiners() {}, retargetMiners() {}},
+                shareProcessor: {replaceExtraWalletVerify() {}, drainExtraVerifyWalletHashes() { return []; }},
+                templateManager: {templateUpdate() {}, anchorBlockUpdate() {}},
+                messageHandler() {},
+                startPortServers() { return Promise.resolve(); }
+            }).startWorker();
+            await new Promise(resolve => setImmediate(resolve));
+            observed.push({
+                id: global.coinFuncs.uniqueWorkerId,
+                bits: global.coinFuncs.uniqueWorkerIdBits,
+                extranonceCount: state.freeEthExtranonces.length
+            });
+        }
+        assert.deepEqual(observed, [
+            {id: 0, bits: 8, extranonceCount: 256},
+            {id: 4, bits: 8, extranonceCount: 256}
+        ]);
+    } finally {
+        global.config = saved.config;
+        global.mysql = saved.mysql;
+        global.coinFuncs = saved.coinFuncs;
+        global.setInterval = saved.setInterval;
+        global.setTimeout = saved.setTimeout;
+        process.exit = saved.exit;
+        console.log = saved.log;
+        console.error = saved.error;
+    }
+});
+
 test("worker startup loads the IP whitelist before starting port servers", () => {
     const saved = {
         config: global.config, mysql: global.mysql, coinFuncs: global.coinFuncs,
