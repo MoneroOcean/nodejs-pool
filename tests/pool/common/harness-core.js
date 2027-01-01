@@ -145,7 +145,7 @@ function createSupportHarness() {
     };
     support.rpcPortDaemon = function rpcPortDaemon(port, method, params, callback) {
         this.rpcPortDaemonCalls.push({ port, method, params });
-        callback({ result: { status: "OK", block_hash: "11".repeat(32) } }, 200);
+        callback({ result: { status: "OK", block_hash: "11".repeat(32), _aux: { chains: [{ block_hash: "22".repeat(32), id: "xtr" }] } } }, 200);
     };
     support.rpcPortDaemon2 = function rpcPortDaemon2(port, method, params, callback) {
         this.rpcPortDaemon2Calls.push({ port, method, params });

@@ -612,4 +612,91 @@ test("forged RTM block candidate rejected with submitblock string reason falls b
         await runtime.stop();
     }
 });
+
+test("parallel PoW verification rejects forged trusted block candidate even if daemon falsely accepts", async () => {
+    const { runtime, database } = await startHarness({
+        templates: createBlockSubmitTemplates("main-parallel-verify-defense")
+    });
+    const socket = {};
+    const originalSlowHashAsync = global.coinFuncs.slowHashAsync;
+    const originalTrustedMiners = global.config.pool.trustedMiners;
+
+    try {
+        global.config.pool.trustedMiners = true;
+        global.coinFuncs.slowHashAsync = function slowHashMismatch(_blob, _bt, _payout, callback) {
+            setImmediate(() => callback("ff".repeat(32)));
+        };
+
+        const loginReply = loginMainMiner(socket, 4101, "worker-parallel-verify");
+        const miner = runtime.getState().activeMiners.get(socket.miner_id);
+        assert.ok(miner);
+        miner.validShares = 20;
+        miner.trust = { trust: 100000, check_height: 0 };
+        runtime.getState().walletTrust[miner.trust_key || miner.payout] = 1000000;
+
+        // Default rpcPortDaemon mock returns status: "OK", simulating a misbehaving daemon
+        // that falsely accepts an invalid block. Parallel PoW verify must still reject the share.
+        const submitReply = submitMainBlockCandidate(socket, 4102, getLoginJobId(loginReply), {
+            nonce: "00000002",
+            result: `01${"00".repeat(31)}`
+        });
+
+        await flushTimers();
+        assert.deepEqual(submitReply.replies, [{ error: "Low difficulty share", result: undefined }]);
+        assert.equal(global.support.rpcPortDaemonCalls.length >= 1, true);
+        assert.equal(database.shares.length, 0);
+        assert.equal(miner.trust.trust, 0);
+        assert.equal(runtime.getState().walletTrust[miner.trust_key || miner.payout], 0);
+
+        // Once trust has been reset, hasBlockSubmitTrust must stay revoked even on a session with validShares > 0.
+        const callsAfterFirst = global.support.rpcPortDaemonCalls.length;
+        const socket2 = {};
+        const loginReply2 = loginMainMiner(socket2, 4103, "worker-parallel-verify-2");
+        const miner2 = runtime.getState().activeMiners.get(socket2.miner_id);
+        assert.ok(miner2);
+        miner2.validShares = 20;
+        miner2.trust = { trust: 0, check_height: 0 };
+        const secondReply = submitMainBlockCandidate(socket2, 4104, getLoginJobId(loginReply2), {
+            nonce: "00000003",
+            result: `01${"00".repeat(31)}`
+        });
+        await flushTimers();
+        assert.deepEqual(secondReply.replies, [{ error: "Low difficulty share", result: undefined }]);
+        assert.equal(global.support.rpcPortDaemonCalls.length, callsAfterFirst);
+    } finally {
+        global.config.pool.trustedMiners = originalTrustedMiners;
+        global.coinFuncs.slowHashAsync = originalSlowHashAsync;
+        await runtime.stop();
+    }
+});
+
+test("verify-rate-limit never triggers unverified daemon block submission", async () => {
+    const { runtime, database } = await startHarness({
+        templates: createBlockSubmitTemplates("main-rate-limit-no-daemon-submit")
+    });
+    const socket = {};
+    const originalSlowHashAsync = global.coinFuncs.slowHashAsync;
+
+    try {
+        global.coinFuncs.slowHashAsync = function slowHashRateLimited(_blob, _bt, _payout, callback) {
+            setImmediate(() => callback(null, "verify-rate-limit"));
+        };
+
+        const loginReply = loginMainMiner(socket, 4201, "worker-rate-limit");
+        const submitReply = submitMainBlockCandidate(socket, 4202, getLoginJobId(loginReply), {
+            nonce: "00000004",
+            result: `01${"00".repeat(31)}`
+        });
+
+        await flushTimers();
+        assert.equal(global.support.rpcPortDaemonCalls.length, 0);
+        assert.equal(database.blocks.length, 0);
+        assert.equal(database.shares.length, 0);
+        assert.equal(submitReply.replies.length, 1);
+        assert.match(String(submitReply.replies[0].error), /Throttled/);
+    } finally {
+        global.coinFuncs.slowHashAsync = originalSlowHashAsync;
+        await runtime.stop();
+    }
+});
 });

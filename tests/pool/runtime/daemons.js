@@ -737,7 +737,9 @@ test("wallet trust enables daemon-first block submit for a new same-wallet sessi
         });
 
         await flushTimers();
-        assert.deepEqual(candidateSubmitReply.replies, [{ error: null, result: { status: "OK" } }]);
+        // Wallet trust still fires daemon submit immediately, while parallel PoW verification
+        // rejects the mismatched nonce so a daemon reply alone can never credit an invalid share.
+        assert.deepEqual(candidateSubmitReply.replies, [{ error: "Low difficulty share", result: undefined }]);
         assert.equal(global.support.rpcPortDaemonCalls.length, 1);
         assert.equal(global.support.rpcPortDaemonCalls[0].port, MAIN_SUBMIT_PORT);
     } finally {

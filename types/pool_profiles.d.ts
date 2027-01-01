@@ -425,6 +425,7 @@ export interface PoolSpecialCoinRuntime {
 export interface PoolBlockAcceptanceContext {
     rpcResult: PoolRpcResult;
     rpcStatus?: number;
+    isDisplaySubmitPort?: boolean;
 }
 
 export interface PoolRpcResult {

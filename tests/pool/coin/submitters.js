@@ -789,8 +789,41 @@ test("btc submitblock profiles only accept null result and reject string reasons
     const ryoPool = coinFuncs.getPoolSettings("RYO");
     assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { status: "OK" } } }), true);
     assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { block_id: "ab".repeat(32) } } }), true);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { status: "BUSY", block_id: "" } } }), false);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { status: "BUSY", block_id: "ab".repeat(32) } } }), false);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { block_id: "" } } }), false);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { block_id: "00".repeat(32) } } }), false);
     assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: "invalid", error: null } }), false);
     assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: null, error: null } }), false);
     assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: true, error: null } }), false);
+
+    const xmrPool = coinFuncs.getPoolSettings("");
+    assert.equal(xmrPool.acceptSubmittedBlock({ rpcResult: { result: { status: "OK" } }, isDisplaySubmitPort: false }), true);
+    assert.equal(xmrPool.acceptSubmittedBlock({ rpcResult: { result: { status: "OK" } }, isDisplaySubmitPort: true }), false);
+    assert.equal(xmrPool.acceptSubmittedBlock({ rpcResult: { result: { status: "OK", _aux: { chains: [{ block_hash: "00".repeat(32) }] } } }, isDisplaySubmitPort: true }), false);
+    assert.equal(xmrPool.acceptSubmittedBlock({ rpcResult: { result: { status: "OK", _aux: { chains: [{ block_hash: "cd".repeat(32) }] } } }, isDisplaySubmitPort: true }), true);
+    let auxFallbackHash = null;
+    xmrPool.resolveSubmittedBlockHash({
+        blockData: Buffer.from("feed", "hex"),
+        blockTemplate: { port: 18081 },
+        coinFuncs: { getBlockID() { return Buffer.from("ef".repeat(32), "hex"); } },
+        isDisplaySubmitPort: true,
+        resultBuff: null,
+        rpcResult: { result: { status: "OK" } }
+    }, (hash) => { auxFallbackHash = hash; });
+    assert.equal(auxFallbackHash, "0".repeat(64));
+
+    const xtmTPool = coinFuncs.getPoolSettings("XTM-T");
+    assert.equal(xtmTPool.acceptSubmittedBlock({ rpcResult: { result: { block_hash: new Array(32).fill(0) } } }), false);
+    assert.equal(xtmTPool.acceptSubmittedBlock({ rpcResult: { result: { block_hash: "00".repeat(32) } } }), false);
+    assert.equal(xtmTPool.acceptSubmittedBlock({ rpcResult: { result: { block_hash: "11".repeat(32) }, error: { code: -1 } } }), false);
+
+    const ergPool = coinFuncs.getPoolSettings("ERG");
+    assert.equal(ergPool.acceptSubmittedBlock({ rpcResult: {}, rpcStatus: 200 }), true);
+    assert.equal(ergPool.acceptSubmittedBlock({ rpcResult: { response: "accepted" }, rpcStatus: 200 }), true);
+    assert.equal(ergPool.acceptSubmittedBlock({ rpcResult: new Error("ECONNREFUSED") }), false);
+    assert.equal(ergPool.acceptSubmittedBlock({ rpcResult: "JSON parse exception: Bad Gateway", rpcStatus: 502 }), false);
+    assert.equal(ergPool.acceptSubmittedBlock({ rpcResult: {}, rpcStatus: 502 }), false);
+    assert.equal(ergPool.acceptSubmittedBlock({ rpcResult: { reason: "bad.request", detail: "bad solution" }, rpcStatus: 200 }), false);
 });
 });
