@@ -507,6 +507,7 @@ export interface PoolProfileSettings {
     sendLoginResult(context: PoolLoginContext): void;
     verifySpecialShare?: ((context: PoolSpecialShareContext) => boolean) | null;
     acceptSubmittedBlock(context: PoolBlockAcceptanceContext): boolean;
+    isSubmitFailure?(context: PoolBlockAcceptanceContext): boolean;
     resolveSubmittedBlockHash(context: PoolBlockHashContext, callback: (blockHash: string) => void): void;
     submitBlockRpc(this: PoolProfileSettings, context: PoolSubmitBlockContext): void;
 }

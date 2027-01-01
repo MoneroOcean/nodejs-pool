@@ -769,4 +769,28 @@ test("xtm submit and verify handlers preserve the pre-refactor special-case tari
     assert.equal(xtmC29Block.header.nonce, "");
     assert.deepEqual(xtmC29Block.header.pow.pow_data, [88]);
 });
+
+test("btc submitblock profiles only accept null result and reject string reasons", () => {
+    const coinFuncs = global.coinFuncs.__realCoinFuncs;
+    for (const coin of ["RTM", "BTRM", "KCN", "RVN", "XNA"]) {
+        const poolSettings = coinFuncs.getPoolSettings(coin);
+        assert.equal(poolSettings.acceptSubmittedBlock({ rpcResult: { result: null, error: null, id: null } }), true, `${coin} should accept null`);
+        assert.equal(poolSettings.acceptSubmittedBlock({ rpcResult: { result: "invalid", error: null, id: null } }), false, `${coin} must reject "invalid"`);
+        assert.equal(poolSettings.acceptSubmittedBlock({ rpcResult: { result: "high-hash", error: null, id: null } }), false, `${coin} must reject "high-hash"`);
+        assert.equal(poolSettings.acceptSubmittedBlock({ rpcResult: { result: "bad-diffbits", error: null, id: null } }), false, `${coin} must reject arbitrary reason string`);
+        assert.equal(poolSettings.acceptSubmittedBlock({ rpcResult: { result: false, error: null, id: null } }), false, `${coin} must reject false`);
+        assert.equal(poolSettings.acceptSubmittedBlock({ rpcResult: { result: null, error: { code: -1, message: "boom" } } }), false, `${coin} must reject error`);
+        assert.equal(poolSettings.isSubmitFailure({ rpcResult: { result: null, error: null, id: null } }), false, `${coin} null is not a failure`);
+        assert.equal(poolSettings.isSubmitFailure({ rpcResult: { result: "invalid", error: null, id: null } }), true, `${coin} "invalid" is a failure`);
+        assert.equal(poolSettings.isSubmitFailure({ rpcResult: { result: "bad-diffbits", error: null, id: null } }), true, `${coin} arbitrary string is a failure`);
+        assert.equal(poolSettings.isSubmitFailure({ rpcResult: { result: false, error: null, id: null } }), true, `${coin} false is a failure`);
+    }
+
+    const ryoPool = coinFuncs.getPoolSettings("RYO");
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { status: "OK" } } }), true);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: { block_id: "ab".repeat(32) } } }), true);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: "invalid", error: null } }), false);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: null, error: null } }), false);
+    assert.equal(ryoPool.acceptSubmittedBlock({ rpcResult: { result: true, error: null } }), false);
+});
 });

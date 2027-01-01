@@ -149,6 +149,10 @@ function createSupportHarness() {
     };
     support.rpcPortDaemon2 = function rpcPortDaemon2(port, method, params, callback) {
         this.rpcPortDaemon2Calls.push({ port, method, params });
+        if (params && typeof params === "object" && params.method === "submitblock") {
+            callback({ result: null, error: null, id: null }, 200);
+            return;
+        }
         callback({ result: true }, 200);
     };
 

@@ -513,4 +513,103 @@ test("block-submit test mode ignores synthetic-result bypass requests from non-l
         await runtime.stop();
     }
 });
+
+test("forged RTM block candidate rejected with submitblock string reason falls back to PoW verify and credits nothing", async () => {
+    const { runtime, database } = await startHarness({
+        templates: [
+            createBaseTemplate({ coin: "", port: MAIN_PORT, idHash: "main-rtm-test", height: 101 }),
+            {
+                ...createBaseTemplate({ coin: "ETH", port: ETH_PORT, idHash: "rtm-invalid-submit", height: 1506716 }),
+                difficulty: 1000
+            }
+        ]
+    });
+    const socket = {};
+    const realCoinFuncs = global.coinFuncs.__realCoinFuncs;
+    const rtmProfile = realCoinFuncs.getPoolProfile("RTM");
+    const originalRpcPortDaemon2 = global.support.rpcPortDaemon2;
+    const originalSlowHashAsync = global.coinFuncs.slowHashAsync;
+    const originalGetPoolProfile = global.coinFuncs.getPoolProfile;
+    const originalGetPoolSettings = global.coinFuncs.getPoolSettings;
+    const originalGetJobProfile = global.coinFuncs.getJobProfile;
+    const originalAlgoShortTypeStr = global.coinFuncs.algoShortTypeStr;
+    const originalPortBlobType = global.coinFuncs.portBlobType;
+    const originalConstructNewBlob = global.coinFuncs.constructNewBlob;
+    const originalConvertBlob = global.coinFuncs.convertBlob;
+    const originalEnableAlgoSwitching = global.config.daemon.enableAlgoSwitching;
+    const originalTrustedMiners = global.config.pool.trustedMiners;
+
+    try {
+        global.config.daemon.enableAlgoSwitching = true;
+        global.config.pool.trustedMiners = true;
+        global.coinFuncs.getPoolProfile = (key) => (key === "ETH" || key === ETH_PORT ? rtmProfile : originalGetPoolProfile.call(global.coinFuncs, key));
+        global.coinFuncs.getPoolSettings = (key) => (key === "ETH" || key === ETH_PORT ? rtmProfile.pool : originalGetPoolSettings.call(global.coinFuncs, key));
+        global.coinFuncs.getJobProfile = (job) => (job && job.coin === "ETH" ? rtmProfile : originalGetJobProfile.call(global.coinFuncs, job));
+        global.coinFuncs.algoShortTypeStr = (port) => (port === ETH_PORT ? "ghostrider" : originalAlgoShortTypeStr.call(global.coinFuncs, port));
+        global.coinFuncs.portBlobType = (port, version) => (port === ETH_PORT ? 104 : originalPortBlobType.call(global.coinFuncs, port, version));
+        global.coinFuncs.constructNewBlob = (template, params, port) => (port === ETH_PORT ? Buffer.from(template) : originalConstructNewBlob.call(global.coinFuncs, template, params, port));
+        global.coinFuncs.convertBlob = (blob, port) => (port === ETH_PORT ? Buffer.from(blob) : originalConvertBlob.call(global.coinFuncs, blob, port));
+        global.support.rpcPortDaemon2 = function rpcPortDaemon2Invalid(port, method, params, callback) {
+            this.rpcPortDaemon2Calls.push({ port, method, params });
+            callback({ result: "invalid", error: null, id: null }, 200);
+        };
+        global.coinFuncs.slowHashAsync = function slowHashMismatch(_blob, _bt, _payout, callback) {
+            setImmediate(() => callback("ff".repeat(32)));
+        };
+
+        const loginReply = invokePoolMethod({
+            socket,
+            id: 4001,
+            method: "login",
+            params: {
+                login: `${MAIN_WALLET}+500`,
+                pass: "worker~ghostrider",
+                algo: ["ghostrider"],
+                "algo-perf": { ghostrider: 1 }
+            }
+        });
+
+        assert.equal(loginReply.replies.length, 1, JSON.stringify(loginReply));
+        assert.equal(loginReply.replies[0].error, null);
+        const miner = runtime.getState().activeMiners.get(socket.miner_id);
+        assert.ok(miner);
+        miner.validShares = 1;
+        miner.trust = { trust: 100000, check_height: 0 };
+        runtime.getState().walletTrust[miner.trust_key || miner.payout] = 1000000;
+
+        const submitReply = invokePoolMethod({
+            socket,
+            id: 4002,
+            method: "submit",
+            params: {
+                id: socket.miner_id,
+                job_id: loginReply.replies[0].result.job.job_id,
+                nonce: "00000001",
+                result: `01${"00".repeat(31)}`
+            }
+        });
+
+        await flushTimers();
+        assert.deepEqual(submitReply.replies, [{ error: "Low difficulty share", result: undefined }]);
+        assert.equal(global.support.rpcPortDaemon2Calls.length, 1);
+        assert.equal(global.support.rpcPortDaemon2Calls[0].params.method, "submitblock");
+        assert.equal(database.altBlocks.length, 0);
+        assert.equal(database.shares.length, 0);
+        assert.equal(miner.trust.trust, 0);
+        assert.equal(runtime.getState().walletTrust[miner.trust_key || miner.payout], 0);
+    } finally {
+        global.config.daemon.enableAlgoSwitching = originalEnableAlgoSwitching;
+        global.config.pool.trustedMiners = originalTrustedMiners;
+        global.support.rpcPortDaemon2 = originalRpcPortDaemon2;
+        global.coinFuncs.slowHashAsync = originalSlowHashAsync;
+        global.coinFuncs.getPoolProfile = originalGetPoolProfile;
+        global.coinFuncs.getPoolSettings = originalGetPoolSettings;
+        global.coinFuncs.getJobProfile = originalGetJobProfile;
+        global.coinFuncs.algoShortTypeStr = originalAlgoShortTypeStr;
+        global.coinFuncs.portBlobType = originalPortBlobType;
+        global.coinFuncs.constructNewBlob = originalConstructNewBlob;
+        global.coinFuncs.convertBlob = originalConvertBlob;
+        await runtime.stop();
+    }
+});
 });
