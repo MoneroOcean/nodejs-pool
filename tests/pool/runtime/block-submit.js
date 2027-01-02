@@ -699,4 +699,78 @@ test("verify-rate-limit never triggers unverified daemon block submission", asyn
         await runtime.stop();
     }
 });
+
+test("Pearl submitBlock accepts status='accepted' via acceptSubmittedBlock instead of failing on status !== 'OK'", async () => {
+    const createShareBlockHelpers = require("../../../lib/pool/share_blocks.js");
+    const { runtime, database } = await startHarness({
+        templates: createBlockSubmitTemplates("pearl-status-accepted-regression")
+    });
+    const realPearlProfile = global.coinFuncs.__realCoinFuncs.getPoolProfile(44109);
+    const originalGetPoolProfile = global.coinFuncs.getPoolProfile;
+    const originalGetPoolWorkDifficulty = global.coinFuncs.getPoolWorkDifficulty;
+
+    try {
+        const expectedHash = "98".repeat(32);
+        let replyPayload = { jsonrpc: "2.0", result: { status: "accepted", block_hash: expectedHash }, id: 1 };
+        const pearlProfileWithStubSubmit = {
+            ...realPearlProfile,
+            pool: {
+                ...realPearlProfile.pool,
+                submitBlockRpc(ctx) {
+                    return ctx.replyFn(replyPayload, 200);
+                }
+            }
+        };
+        global.coinFuncs.getPoolProfile = (port) => (port === 44109 ? pearlProfileWithStubSubmit : originalGetPoolProfile.call(global.coinFuncs, port));
+        global.coinFuncs.getPoolWorkDifficulty = (_port, diff) => diff;
+
+        const helpers = createShareBlockHelpers({
+            crypto: require("node:crypto"),
+            debug: () => {},
+            divideBaseDiff: () => 1,
+            bigIntFromBuffer: () => 1n,
+            toBigInt: (v) => BigInt(v),
+            baseRavenDiff: 1,
+            anchorState: { current: 3841256, previous: 3841255 },
+            activeBlockTemplates: { PRL: { coin: "PRL", port: 44109, height: 165348, difficulty: 19891519913639310 } },
+            walletTrust: {},
+            processSend: () => {},
+            clearWalletSessionTrust: () => {},
+            getThreadName: () => "[T] ",
+            formatCoinPort: () => "PRL/44109",
+            isBlockSubmitTestModeEnabled: () => true,
+            getLastMinerLogTime: () => ({}),
+            setLastMinerLogTime: () => {}
+        });
+
+        const miner = { payout: MAIN_WALLET, logString: "test-prl", poolTypeEnum: 0, trust: { trust: 100 } };
+        const job = { id: "job-1", coin: "PRL", difficulty: 100000 };
+        const bt = { coin: "PRL", port: 44109, height: 165348, difficulty: 19891519913639310 };
+
+        let acceptedOutcome = null;
+        helpers.submitBlock(miner, job, bt, "proof-b64", null, 19891519913639310, false, true, undefined, (ok) => {
+            acceptedOutcome = ok;
+        });
+        await flushTimers();
+        assert.equal(acceptedOutcome, true);
+        assert.equal(database.altBlocks.length, 1);
+        assert.equal(database.altBlocks[0].payload.port, 44109);
+        assert.equal(database.altBlocks[0].payload.height, 165348);
+        assert.equal(database.altBlocks[0].payload.hash, expectedHash);
+        assert.equal(database.altBlocks[0].payload.anchor_height, 3841256);
+
+        replyPayload = { jsonrpc: "2.0", result: { status: "rejected" }, id: 2 };
+        let rejectedOutcome = null;
+        helpers.submitBlock(miner, job, bt, "proof-b64", null, 19891519913639310, false, true, undefined, (ok) => {
+            rejectedOutcome = ok;
+        });
+        await flushTimers();
+        assert.equal(rejectedOutcome, false);
+        assert.equal(database.altBlocks.length, 1);
+    } finally {
+        global.coinFuncs.getPoolProfile = originalGetPoolProfile;
+        global.coinFuncs.getPoolWorkDifficulty = originalGetPoolWorkDifficulty;
+        await runtime.stop();
+    }
+});
 });

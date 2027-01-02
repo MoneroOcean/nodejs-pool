@@ -211,6 +211,13 @@ function createPendingJobDatabase() {
             return this.index === -1 ? null : this.entries[this.index][0];
         }
 
+        goToRange(target) {
+            const targetKey = String(target);
+            const foundIndex = this.entries.findIndex(([key]) => String(key) >= targetKey);
+            this.index = foundIndex;
+            return this.index === -1 ? null : this.entries[this.index][0];
+        }
+
         goToNext() {
             if (this.index === -1 || this.index + 1 >= this.entries.length) {
                 this.index = -1;
@@ -1176,6 +1183,168 @@ test("pending block jobs back off retries and cap the delay", () => {
         retryJob = Array.from(storage.jobs.values())[0];
         assert.equal(retryJob.attempts, 5);
         assert.equal(retryJob.nextAttemptAt, 5080);
+    } finally {
+        Date.now = originalDateNow;
+        pendingJobs.close();
+        restore();
+    }
+});
+
+test("BTC-style 'Block not found' altblock header errors finalize as orphan after grace period", () => {
+    const restore = installRemoteShareGlobals();
+    const { database, stores } = createPendingJobDatabase();
+    const storage = createMapStorage();
+    const originalDateNow = Date.now;
+    let fakeNow = 10000;
+    const logs = [];
+
+    Date.now = () => fakeNow;
+    global.coinFuncs = {
+        getPortBlockHeaderByHash(_port, _hash, callback) {
+            callback(true, { result: null, error: { code: -5, message: "Block not found" } });
+        },
+        getPoolProfile() {
+            return { pool: {} };
+        },
+        PORT2COIN() {
+            return "RTM";
+        },
+        PORT2COIN_FULL() {
+            return "RTM";
+        }
+    };
+
+    const pendingJobs = createPendingJobs({
+        database,
+        logger: { log(message) { logs.push(message); } },
+        retryDelayMs: 100,
+        orphanGraceMs: 500,
+        storage
+    });
+
+    try {
+        const altBlock = {
+            hash: "cd".repeat(32),
+            difficulty: 100,
+            shares: 0,
+            timestamp: fakeNow,
+            poolType: PROTOS.POOLTYPE.PPLNS,
+            unlocked: false,
+            valid: true,
+            port: 9998,
+            height: 1506670,
+            anchor_height: 3840905
+        };
+        pendingJobs.enqueueAltBlock(1798830000, PROTOS.AltBlock.encode(altBlock), altBlock);
+
+        pendingJobs.processDueJobs();
+        assert.equal(storage.jobs.size, 1);
+        assert.equal(logs.some((line) => line.includes("status=waiting-orphan-confirmation")), true);
+
+        fakeNow += 600;
+        pendingJobs.processDueJobs();
+        assert.equal(storage.jobs.size, 0);
+        assert.equal(logs.some((line) => line.includes("status=orphan-finalized")), true);
+        assert.equal(stores.altblockDB.size, 1);
+        const stored = PROTOS.AltBlock.decode(stores.altblockDB.get(1798830000));
+        assert.equal(stored.valid, false);
+        assert.equal(stored.unlocked, true);
+    } finally {
+        Date.now = originalDateNow;
+        pendingJobs.close();
+        restore();
+    }
+});
+
+test("lmdb pending job polling prioritizes main-chain blocks and round-robins altblocks under backlog", () => {
+    const restore = installRemoteShareGlobals();
+    const { database, stores } = createPendingJobDatabase();
+    const originalDateNow = Date.now;
+    let fakeNow = 20000;
+    const processedPorts = [];
+
+    Date.now = () => fakeNow;
+    global.coinFuncs = {
+        getBlockHeaderByHash(_hash, callback) {
+            callback(null, { reward: 600 });
+        },
+        getPortBlockHeaderByHash(port, _hash, callback) {
+            processedPorts.push(port);
+            if (port === 9999) {
+                callback(null, { reward: 42 });
+                return;
+            }
+            callback(true, { error: { message: "temporary rpc error" } });
+        },
+        getPoolProfile() {
+            return { pool: {} };
+        },
+        PORT2COIN(port) {
+            return port === 18081 ? "XMR" : `P${port}`;
+        },
+        PORT2COIN_FULL(port) {
+            return port === 18081 ? "XMR" : `P${port}`;
+        }
+    };
+
+    const pendingJobs = createPendingJobs({
+        database,
+        logger: { log() {} },
+        retryDelayMs: 1,
+        maxRetryDelayMs: 1
+    });
+
+    try {
+        for (let i = 0; i < 150; i += 1) {
+            const altBlock = {
+                hash: i.toString(16).padStart(64, "0"),
+                difficulty: 100,
+                shares: 0,
+                timestamp: fakeNow,
+                poolType: PROTOS.POOLTYPE.PPLNS,
+                unlocked: false,
+                valid: true,
+                port: 9998,
+                height: 1506670,
+                anchor_height: 3840905
+            };
+            pendingJobs.enqueueAltBlock(1798830000 + i, PROTOS.AltBlock.encode(altBlock), altBlock);
+        }
+        const laterAlt = {
+            hash: "ee".repeat(32),
+            difficulty: 100,
+            shares: 0,
+            timestamp: fakeNow,
+            poolType: PROTOS.POOLTYPE.PPLNS,
+            unlocked: false,
+            valid: true,
+            port: 9999,
+            height: 1,
+            anchor_height: 3840905
+        };
+        pendingJobs.enqueueAltBlock(1798839999, PROTOS.AltBlock.encode(laterAlt), laterAlt);
+
+        const mainBlock = {
+            hash: "ff".repeat(32),
+            difficulty: 1000,
+            shares: 0,
+            timestamp: fakeNow,
+            poolType: PROTOS.POOLTYPE.PPLNS,
+            unlocked: false,
+            valid: true
+        };
+        pendingJobs.enqueueBlock(3840909, PROTOS.Block.encode(mainBlock), mainBlock);
+
+        // First poll: main-chain XMR block must be stored immediately despite 150 lexicographically earlier alt:9998 rows.
+        pendingJobs.processDueJobs();
+        assert.equal(stores.blockDB.has(3840909), true);
+        assert.equal(stores.altblockDB.has(1798839999), false);
+
+        // Second poll: round-robin cursor must advance past the first 99 alt:9998 rows and reach alt:9999.
+        fakeNow += 10;
+        pendingJobs.processDueJobs();
+        assert.equal(stores.altblockDB.has(1798839999), true);
+        assert.equal(processedPorts.includes(9999), true);
     } finally {
         Date.now = originalDateNow;
         pendingJobs.close();
